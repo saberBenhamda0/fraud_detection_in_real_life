@@ -1,0 +1,5 @@
+[
+  {"merchant_id": "m-risk-01", "reason": "known_mule"},
+  {"merchant_id": "m-risk-02", "reason": "card_testing"},
+  {"merchant_id": "m-risk-03", "reason": "high_chargeback"}
+]

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paytanja.local/schemas/daily_risk_stats.json",
+  "title": "Daily risk statistics",
+  "description": "Iceberg table paytanja.gold.daily_risk_stats.",
+  "type": "object",
+  "required": ["stat_date", "transaction_count", "calculated_at"],
+  "properties": {
+    "stat_date": {"type": "string", "format": "date"},
+    "transaction_count": {"type": "integer"},
+    "distinct_cards": {"type": "integer"},
+    "total_amount": {"type": "number"},
+    "average_amount": {"type": "number"},
+    "p95_amount": {"type": "number"},
+    "transactions_above_10x": {"type": "integer"},
+    "alert_count": {"type": "integer"},
+    "alerts_unusual_amount": {"type": "integer"},
+    "alerts_transaction_burst": {"type": "integer"},
+    "alerts_impossible_travel": {"type": "integer"},
+    "alerts_risky_merchant": {"type": "integer"},
+    "calculated_at": {"type": "string", "format": "date-time"}
+  },
+  "additionalProperties": false
+}

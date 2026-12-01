@@ -1,0 +1,275 @@
+name: paytanja
+
+x-kafka-common: &kafka-common
+  image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
+  networks: [paytanja]
+  environment: &kafka-env
+    CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set KAFKA_CLUSTER_ID in infra/.env}
+    KAFKA_PROCESS_ROLES: broker,controller
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 10s
+    timeout: 10s
+    retries: 12
+
+x-spark-common: &spark-common
+  build:
+    context: ..
+    dockerfile: infra/spark/Dockerfile
+    args:
+      SPARK_IMAGE: ${SPARK_IMAGE:-apache/spark:4.1.2}
+  user: root
+  networks: [paytanja]
+  env_file: [.env]
+  volumes:
+    - ./spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    - ../streaming:/opt/app/streaming:ro
+    - ../batch:/opt/app/batch:ro
+    - ../storage:/opt/app/storage:ro
+    - ../config:/opt/app/config:ro
+    - ../schemas:/opt/app/schemas:ro
+    - ./spark/submit-streaming.sh:/opt/app/infra/spark/submit-streaming.sh:ro
+    - ./spark/submit-batch.sh:/opt/app/infra/spark/submit-batch.sh:ro
+    - warehouse:/opt/warehouse
+    - checkpoints:/opt/checkpoints
+    - ivy-cache:/root/.ivy2
+
+services:
+  kafka-1:
+    <<: *kafka-common
+    container_name: kafka-1
+    hostname: kafka-1
+    ports: ["19092:19092"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:19092
+    volumes: [kafka-1-data:/var/lib/kafka/data]
+
+  kafka-2:
+    <<: *kafka-common
+    container_name: kafka-2
+    hostname: kafka-2
+    ports: ["19093:19093"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:19093
+    volumes: [kafka-2-data:/var/lib/kafka/data]
+
+  kafka-3:
+    <<: *kafka-common
+    container_name: kafka-3
+    hostname: kafka-3
+    ports: ["19094:19094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:19094
+    volumes: [kafka-3-data:/var/lib/kafka/data]
+
+
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest   # pin a specific version
+    container_name: kafka-ui
+    networks: [paytanja]
+    depends_on:
+      kafka-1: {condition: service_healthy}
+    ports: ["8088:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: paytanja
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+
+  kafka-init:
+    image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
+    container_name: kafka-init
+    networks: [paytanja]
+    depends_on:
+      kafka-1: {condition: service_healthy}
+      kafka-2: {condition: service_healthy}
+      kafka-3: {condition: service_healthy}
+    env_file: [.env]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    volumes:
+      - ./kafka/create-topics.sh:/init-topics.sh:ro
+    entrypoint: ["/bin/bash", "/init-topics.sh"]
+    restart: "no"
+
+  cassandra:
+    image: ${CASSANDRA_IMAGE:-cassandra:5.0}
+    container_name: cassandra
+    networks: [paytanja]
+    ports: ["9042:9042"]
+    environment:
+      CASSANDRA_CLUSTER_NAME: paytanja-dev
+      CASSANDRA_DC: dc1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+    volumes:
+      - cassandra-data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 40s
+
+  cassandra-init:
+    image: ${CASSANDRA_IMAGE:-cassandra:5.0}
+    container_name: cassandra-init
+    networks: [paytanja]
+    depends_on:
+      cassandra: {condition: service_healthy}
+    env_file: [.env]
+    volumes:
+      - ./cassandra/init.sh:/init.sh:ro
+      - ../storage/cassandra:/schema:ro
+    entrypoint: ["/bin/bash", "/init.sh"]
+    restart: "no"
+
+  producer:
+    build:
+      context: ..
+      dockerfile: infra/producer/Dockerfile
+    container_name: producer
+    networks: [paytanja]
+    env_file: [.env]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    volumes:
+      - ../config:/opt/app/config:ro
+      - ../producer:/opt/app/producer:ro
+      - ../schemas:/opt/app/schemas:ro
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ..
+      dockerfile: infra/services/Dockerfile
+    container_name: api
+    networks: [paytanja]
+    env_file: [.env]
+    depends_on:
+      cassandra-init:
+        condition: service_completed_successfully
+    ports: ["8000:8000"]
+    volumes:
+      - ../config:/opt/app/config:ro
+      - ../services:/opt/app/services:ro
+      - ../storage:/opt/app/storage:ro
+    restart: unless-stopped
+
+  spark-master:
+    <<: *spark-common
+    container_name: spark-master
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    ports: ["8080:8080", "7077:7077", "4040:4040"]
+
+  spark-worker:
+    <<: *spark-common
+    container_name: spark-worker
+    hostname: spark-worker
+    depends_on: [spark-master]
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+    ports: ["8081:8081"]
+
+  streaming:
+    <<: *spark-common
+    container_name: spark-streaming
+    hostname: spark-streaming
+    depends_on:
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+      cassandra-init:
+        condition: service_completed_successfully
+      cassandra:
+        condition: service_healthy
+    command: ["/bin/bash", "/opt/app/infra/spark/submit-streaming.sh"]
+    ports: ["4041:4040"]
+
+  airflow-postgres:
+      image: postgres:16-alpine
+      container_name: airflow-postgres
+      networks: [paytanja]
+      environment:
+        POSTGRES_USER: airflow
+        POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in infra/.env}
+        POSTGRES_DB: airflow
+      volumes:
+        - airflow-pg-data:/var/lib/postgresql/data
+      mem_limit: 256m
+      healthcheck:
+        test: ["CMD-SHELL", "pg_isready -U airflow"]
+        interval: 10s
+        timeout: 5s
+        retries: 10
+
+  airflow:
+    build:
+      context: ./airflow
+      args:
+        AIRFLOW_IMAGE: ${AIRFLOW_IMAGE:-apache/airflow:2.10.4}
+    container_name: airflow
+    networks: [paytanja]
+    depends_on:
+      airflow-postgres: {condition: service_healthy}
+    env_file: [.env]
+    group_add: ["${DOCKER_GID:-0}"]
+    security_opt:
+      - label=disable
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in infra/.env}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?set AIRFLOW_SECRET_KEY in infra/.env}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-postgres/airflow
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 30
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    ports: ["8082:8080"]
+    mem_limit: 1536m
+    volumes:
+      - ./airflow/entrypoint.sh:/entrypoint.sh:ro
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - airflow-logs:/opt/airflow/logs
+
+
+
+networks:
+  paytanja:
+    name: paytanja
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  cassandra-data:
+  warehouse:
+  checkpoints:
+  ivy-cache:
+  airflow-pg-data:
+  airflow-logs:

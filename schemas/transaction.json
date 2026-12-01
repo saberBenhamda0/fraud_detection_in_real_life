@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paytanja.local/schemas/transaction.json",
+  "title": "Transaction",
+  "description": "Kafka topic transactions. Key is card_id. fraude_injectee is an evaluation label and is not a detection feature.",
+  "type": "object",
+  "required": [
+    "transaction_id",
+    "card_id",
+    "merchant_id",
+    "amount",
+    "currency",
+    "city",
+    "latitude",
+    "longitude",
+    "event_timestamp",
+    "fraude_injectee"
+  ],
+  "properties": {
+    "transaction_id": {"type": "string"},
+    "card_id": {"type": "string"},
+    "merchant_id": {"type": "string"},
+    "amount": {"type": "number"},
+    "currency": {"type": "string"},
+    "city": {"type": "string"},
+    "latitude": {"type": "number"},
+    "longitude": {"type": "number"},
+    "event_timestamp": {"type": "string", "format": "date-time"},
+    "fraude_injectee": {
+      "type": "boolean",
+      "description": "True when the generator planted a scenario. Detection must ignore it."
+    }
+  },
+  "additionalProperties": true
+}

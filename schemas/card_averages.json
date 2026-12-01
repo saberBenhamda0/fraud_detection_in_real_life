@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paytanja.local/schemas/card_averages.json",
+  "title": "Gold card averages",
+  "description": "Iceberg table paytanja.gold.card_averages. One current row per card.",
+  "type": "object",
+  "required": [
+    "card_id",
+    "average_amount",
+    "transaction_count",
+    "calculated_at",
+    "period_start",
+    "period_end"
+  ],
+  "properties": {
+    "card_id": {"type": "string"},
+    "average_amount": {"type": "number"},
+    "transaction_count": {"type": "integer", "minimum": 0},
+    "calculated_at": {"type": "string", "format": "date-time"},
+    "period_start": {"type": "string", "format": "date-time"},
+    "period_end": {"type": "string", "format": "date-time"}
+  },
+  "additionalProperties": false
+}

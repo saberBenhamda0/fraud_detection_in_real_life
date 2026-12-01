@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paytanja.local/schemas/alert.json",
+  "title": "Alert",
+  "description": "Kafka topic alertes. Extra contextual fields are allowed.",
+  "type": "object",
+  "required": [
+    "alert_id",
+    "transaction_id",
+    "card_id",
+    "rule",
+    "fraud_score",
+    "detected_at"
+  ],
+  "properties": {
+    "alert_id": {"type": "string"},
+    "transaction_id": {"type": "string"},
+    "card_id": {"type": "string"},
+    "rule": {"type": "string"},
+    "fraud_score": {"type": "number", "minimum": 0, "maximum": 1},
+    "detected_at": {"type": "string", "format": "date-time"},
+    "event_timestamp": {"type": "string", "format": "date-time"},
+    "details": {"type": "string"}
+  },
+  "additionalProperties": true
+}
