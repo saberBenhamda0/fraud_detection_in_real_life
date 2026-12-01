@@ -11,6 +11,8 @@ x-kafka-common: &kafka-common
     KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
     KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
     KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+    KAFKA_LOG_DIRS: /var/lib/kafka/data
+    KAFKA_METADATA_LOG_DIR: /var/lib/kafka/data
     KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
     KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
     KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
@@ -32,6 +34,10 @@ x-spark-common: &spark-common
   user: root
   networks: [paytanja]
   env_file: [.env]
+  environment: &spark-storage-env
+    # Keep these paths on the named volumes even if an older .env is used.
+    ICEBERG_WAREHOUSE: file:///opt/warehouse/iceberg
+    CHECKPOINT_DIR: /opt/checkpoints
   volumes:
     - ./spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
     - ../streaming:/opt/app/streaming:ro
@@ -183,6 +189,7 @@ services:
     depends_on: [spark-master]
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     environment:
+      <<: *spark-storage-env
       SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
       SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
     ports: ["${SPARK_WORKER_UI_HOST_PORT:-8081}:8081"]

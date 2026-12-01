@@ -6,7 +6,7 @@ export PYSPARK_PYTHON="${PYSPARK_PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
 
 CATALOG="${ICEBERG_CATALOG:-paytanja}"
-WAREHOUSE="${ICEBERG_WAREHOUSE:-file:///warehouse/iceberg}"
+WAREHOUSE="${ICEBERG_WAREHOUSE:-file:///opt/warehouse/iceberg}"
 MASTER="${SPARK_MASTER:-spark://spark-master:7077}"
 PACKAGES="${SPARK_PACKAGES:-org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.2,org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0}"
 DRIVER_HOST="${SPARK_DRIVER_HOST:-spark-streaming}"
@@ -39,7 +39,6 @@ exec /opt/spark/bin/spark-submit \
   --master "${MASTER}" \
   --deploy-mode client \
   --packages "${PACKAGES}" \
-  --conf spark.jars.ivy=/tmp/.ivy2 \
   --conf "spark.driver.host=${DRIVER_HOST}" \
   --conf spark.driver.bindAddress=0.0.0.0 \
   --conf spark.driver.port=7100 \
