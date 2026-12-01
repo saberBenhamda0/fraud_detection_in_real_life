@@ -2,15 +2,7 @@
 
 from __future__ import annotations
 
-import logging
-from pathlib import Path
-
 from config.settings import Settings
-from storage.iceberg.ddl import split_sql
-
-logger = logging.getLogger(__name__)
-
-SCHEMA_PATH = Path(__file__).with_name("cassandra") / "schema.cql"
 
 INSERT_CQL = """
 INSERT INTO transactions_by_card (
@@ -55,15 +47,6 @@ def connect(settings: Settings):
     )
     _session = _cluster.connect()
     return _session
-
-
-def ensure_schema(settings: Settings, schema_path: Path = SCHEMA_PATH) -> None:
-    session = connect(settings)
-    script = schema_path.read_text(encoding="utf-8")
-    for statement in split_sql(script):
-        logger.info("Applying Cassandra DDL: %s", statement.splitlines()[0])
-        session.execute(statement)
-    session.set_keyspace(settings.cassandra_keyspace)
 
 
 def insert_transactions(settings: Settings, rows: list[dict]) -> None:

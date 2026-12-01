@@ -1,11 +1,12 @@
 -- Development keyspace. Replication factor 1 matches the single-node cluster.
 -- Production choices are documented in docs/cassandra.md.
-CREATE KEYSPACE IF NOT EXISTS paytanja
-WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+CREATE KEYSPACE IF NOT EXISTS "{{keyspace}}"
+WITH replication = {'class': 'NetworkTopologyStrategy', '{{datacenter}}': 1}
+AND durable_writes = true;
 
 -- Latest transactions for one card: partition by card_id, newest timestamp first.
 -- transaction_id is part of the key so a replayed insert overwrites the same row.
-CREATE TABLE IF NOT EXISTS paytanja.transactions_by_card (
+CREATE TABLE IF NOT EXISTS "{{keyspace}}".transactions_by_card (
     card_id text,
     event_timestamp timestamp,
     transaction_id text,

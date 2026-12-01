@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 
 from config.logging import configure_logging
 from config.settings import Settings
-from storage.cassandra_client import fetch_recent
+from storage.cassandra_client import connect, fetch_recent
 
 settings = Settings.from_env()
 configure_logging(settings)
@@ -20,6 +20,21 @@ app = FastAPI(title="PayTanja history", version="0.1.0")
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready() -> dict:
+    try:
+        table = connect(settings).execute(
+            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = %s AND table_name = %s",
+            (settings.cassandra_keyspace, "transactions_by_card"),
+            timeout=3,
+        ).one()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Cassandra is unavailable") from exc
+    if table is None:
+        raise HTTPException(status_code=503, detail="Cassandra transaction table is missing")
+    return {"status": "ready"}
 
 
 @app.get("/cards/{card_id}/transactions")

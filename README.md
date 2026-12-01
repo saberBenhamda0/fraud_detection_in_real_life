@@ -19,9 +19,9 @@ Le nom de projet est `paytanja` par défaut. Pour une autre instance locale, cho
 | `kafka` | Trois brokers Kafka et initialisation des topics |
 | `airflow` | PostgreSQL et Airflow |
 | `kafka-ui` | Kafka, initialisation des topics et interface Kafka |
-| `pipeline` | Kafka, initialisation des topics, producteur et détection Spark |
+| `pipeline` | Kafka, initialisation des topics, contrôle Gold, producteur et détection Spark |
 
-Cassandra, son initialisation, l'API d'historique et le master et worker Spark sont sans profil. Pour un démarrage ciblé, indiquez les services à Compose par leur nom. Les scripts Bash `infra/airflow/scripts/airflow-start.sh` et `infra/airflow/scripts/airflow-stop.sh` ciblent Airflow et son PostgreSQL dans le projet configuré.
+Cassandra, son initialisation, l'API d'historique, le master et worker Spark et l'initialisation Iceberg sont sans profil. Pour un démarrage ciblé, indiquez les services à Compose par leur nom. Les scripts Bash `infra/airflow/scripts/airflow-start.sh` et `infra/airflow/scripts/airflow-stop.sh` ciblent Airflow et son PostgreSQL dans le projet configuré.
 
 ## Persistance et reprise d'une installation existante
 
@@ -36,6 +36,55 @@ Avant toute recréation d'une installation existante, inventoriez les conteneurs
 - Si Spark écrivait dans `/warehouse/iceberg` ou `/checkpoints`, sauvegardez les données de chaque conteneur concerné avant de le recréer. Un catalogue Iceberg peut référencer les anciens chemins absolus. Vérifiez la lisibilité de ses snapshots et la compatibilité des checkpoints avant une reprise. Un déplacement de fichiers seul peut laisser des références Iceberg invalides ou faire redémarrer Spark sans ses offsets.
 
 Après cet inventaire, vérifiez en environnement de test les droits d'écriture et la reprise avec les mêmes volumes. Contrôlez les offsets et le quorum Kafka, les snapshots Iceberg, les checkpoints Spark, la réutilisation des JAR Ivy et la conservation des données Cassandra et PostgreSQL.
+
+## Démarrage progressif prévu en 02.7
+
+Pour une installation existante, terminer l'inventaire et le [diagnostic Cassandra](docs/cassandra.md) avant de recréer des conteneurs. Exécuter les paliers un à un. Les commandes `up --wait` doivent réussir avant de continuer. Pour chaque tâche d'initialisation, vérifier `Exited (0)` avec `ps -a`. Attendre la fin de la tâche si elle est encore en cours, puis consulter ses logs en cas d'échec ou d'attente prolongée.
+
+```powershell
+$dc = @('compose', '--env-file', 'infra/.env', '-f', 'infra/docker-compose.yaml', '--profile', 'kafka', '--profile', 'airflow')
+
+docker @dc up -d --wait --wait-timeout 420 kafka-1 kafka-2 kafka-3
+docker @dc up -d kafka-init
+docker @dc ps -a kafka-init
+```
+
+Une fois les topics vérifiés, démarrer Cassandra et initialiser son schéma.
+
+```powershell
+docker @dc up -d --wait --wait-timeout 420 cassandra
+docker @dc up -d cassandra-init
+docker @dc ps -a cassandra-init
+```
+
+Une fois le schéma vérifié, démarrer Spark et initialiser le catalogue Iceberg.
+
+```powershell
+docker @dc up -d --wait --wait-timeout 420 spark-master
+docker @dc up -d --wait --wait-timeout 420 spark-worker
+docker @dc up -d iceberg-init
+docker @dc ps -a iceberg-init
+```
+
+Une fois le catalogue vérifié, démarrer PostgreSQL, puis Airflow. L'API peut être validée dès la réussite de `cassandra-init`.
+
+```powershell
+docker @dc up -d --wait --wait-timeout 420 airflow-postgres
+docker @dc up -d --wait --wait-timeout 420 airflow
+docker @dc up -d --wait --wait-timeout 420 api
+```
+
+L'API expose `/health` pour la disponibilité du processus HTTP et `/ready` pour vérifier la connexion à Cassandra et la présence de la table. Pour diagnostiquer une tâche, utiliser par exemple `docker @dc logs --tail 40 cassandra-init`.
+
+Dans un environnement d'essai dont le catalogue est vide, cibler `gold-check` pour vérifier le refus avant la démonstration.
+
+```powershell
+docker @dc --profile pipeline up -d gold-check
+docker @dc --profile pipeline ps -a gold-check
+docker @dc --profile pipeline logs --tail 40 gold-check
+```
+
+Sur ce catalogue, la tâche doit se terminer avec un code non nul et signaler que la référence Gold est vide. Pour la démonstration complète, amorcer la référence avec le traitement prévu aux étapes 04 et 06, puis vérifier que `gold-check` sort avec le code 0. Démarrer ensuite `streaming` et `producer` en les ciblant selon le scénario. Le streaming revérifie la référence à chaque lancement.
 
 ## Soumission Spark
 

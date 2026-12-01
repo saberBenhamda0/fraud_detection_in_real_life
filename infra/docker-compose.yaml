@@ -20,10 +20,17 @@ x-kafka-common: &kafka-common
     KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
   healthcheck:
-    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
-    interval: 10s
-    timeout: 10s
-    retries: 12
+    test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "127.0.0.1:9092", "--list"]
+    interval: 30s
+    timeout: 15s
+    retries: 8
+    start_period: 90s
+
+x-cassandra-client-env: &cassandra-client-env
+  CASSANDRA_CONTACT_POINTS: cassandra
+  CASSANDRA_PORT: "9042"
+  CASSANDRA_LOCAL_DC: &cassandra-dc dc_tanger
+  CASSANDRA_CONSISTENCY: LOCAL_ONE
 
 x-spark-common: &spark-common
   build:
@@ -35,6 +42,7 @@ x-spark-common: &spark-common
   networks: [paytanja]
   env_file: [.env]
   environment: &spark-storage-env
+    <<: *cassandra-client-env
     # Keep these paths on the named volumes even if an older .env is used.
     ICEBERG_WAREHOUSE: file:///opt/warehouse/iceberg
     CHECKPOINT_DIR: /opt/checkpoints
@@ -48,6 +56,8 @@ x-spark-common: &spark-common
     - ./spark/submit.sh:/opt/app/infra/spark/submit.sh:ro
     - ./spark/submit-streaming.sh:/opt/app/infra/spark/submit-streaming.sh:ro
     - ./spark/submit-batch.sh:/opt/app/infra/spark/submit-batch.sh:ro
+    - ./spark/bootstrap.py:/opt/app/infra/spark/bootstrap.py:ro
+    - ./spark/healthcheck.py:/opt/app/infra/spark/healthcheck.py:ro
     - warehouse:/opt/warehouse
     - checkpoints:/opt/checkpoints
     - ivy-cache:/root/.ivy2
@@ -92,7 +102,7 @@ services:
     profiles: [kafka-ui]
     networks: [paytanja]
     depends_on:
-      kafka-1: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
     ports: ["${KAFKA_UI_HOST_PORT:-8088}:8080"]
     environment:
       KAFKA_CLUSTERS_0_NAME: paytanja
@@ -118,18 +128,26 @@ services:
     ports: ["${CASSANDRA_HOST_PORT:-9042}:9042"]
     environment:
       CASSANDRA_CLUSTER_NAME: paytanja-dev
-      CASSANDRA_DC: dc1
+      CASSANDRA_DC: *cassandra-dc
       CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
       MAX_HEAP_SIZE: 512M
       HEAP_NEWSIZE: 128M
     volumes:
       - cassandra-data:/var/lib/cassandra
     healthcheck:
-      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' >/dev/null 2>&1"]
+      test:
+        - CMD
+        - bash
+        - -o
+        - pipefail
+        - -c
+        - >-
+          cqlsh 127.0.0.1 9042 --connect-timeout=5 --request-timeout=5
+          -e 'SELECT data_center FROM system.local;' | grep -wF "$$CASSANDRA_DC"
       interval: 15s
       timeout: 10s
       retries: 20
-      start_period: 40s
+      start_period: 90s
 
   cassandra-init:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0.9}
@@ -137,8 +155,10 @@ services:
     depends_on:
       cassandra: {condition: service_healthy}
     env_file: [.env]
+    environment: *cassandra-client-env
     volumes:
       - ./cassandra/init.sh:/init.sh:ro
+      - ./cassandra/init.py:/init-cassandra.py:ro
       - ../storage/cassandra:/schema:ro
     entrypoint: ["/bin/bash", "/init.sh"]
     restart: "no"
@@ -165,6 +185,7 @@ services:
       dockerfile: infra/services/Dockerfile
     networks: [paytanja]
     env_file: [.env]
+    environment: *cassandra-client-env
     depends_on:
       cassandra-init:
         condition: service_completed_successfully
@@ -174,6 +195,12 @@ services:
       - ../services:/opt/app/services:ro
       - ../storage:/opt/app/storage:ro
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=5).close()"]
+      interval: 20s
+      timeout: 8s
+      retries: 6
+      start_period: 40s
 
   spark-master:
     <<: *spark-common
@@ -183,17 +210,51 @@ services:
       - "${SPARK_MASTER_UI_HOST_PORT:-8080}:8080"
       - "${SPARK_MASTER_HOST_PORT:-7077}:7077"
       - "${SPARK_BATCH_UI_HOST_PORT:-4040}:4040"
+    healthcheck:
+      test: ["CMD", "python3", "/opt/app/infra/spark/healthcheck.py", "master"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
+      start_period: 45s
 
   spark-worker:
     <<: *spark-common
     hostname: spark-worker
-    depends_on: [spark-master]
+    depends_on:
+      spark-master: {condition: service_healthy}
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     environment:
       <<: *spark-storage-env
       SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
       SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
     ports: ["${SPARK_WORKER_UI_HOST_PORT:-8081}:8081"]
+    healthcheck:
+      test: ["CMD", "python3", "/opt/app/infra/spark/healthcheck.py", "worker"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
+      start_period: 45s
+
+  iceberg-init:
+    <<: *spark-common
+    depends_on:
+      spark-worker: {condition: service_healthy}
+    environment:
+      <<: *spark-storage-env
+      SPARK_DRIVER_HOST: iceberg-init
+    command: ["/bin/bash", "/opt/app/infra/spark/submit-batch.sh", "/opt/app/infra/spark/bootstrap.py", "init-iceberg"]
+    restart: "no"
+
+  gold-check:
+    <<: *spark-common
+    profiles: [pipeline]
+    depends_on:
+      iceberg-init: {condition: service_completed_successfully}
+    environment:
+      <<: *spark-storage-env
+      SPARK_DRIVER_HOST: gold-check
+    command: ["/bin/bash", "/opt/app/infra/spark/submit-batch.sh", "/opt/app/infra/spark/bootstrap.py", "check-gold"]
+    restart: "no"
 
   streaming:
     <<: *spark-common
@@ -201,15 +262,17 @@ services:
     hostname: spark-streaming
     depends_on:
       spark-master:
-        condition: service_started
+        condition: service_healthy
       spark-worker:
-        condition: service_started
+        condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
       cassandra-init:
         condition: service_completed_successfully
       cassandra:
         condition: service_healthy
+      gold-check:
+        condition: service_completed_successfully
     command: ["/bin/bash", "/opt/app/infra/spark/submit-streaming.sh"]
     ports: ["${SPARK_STREAMING_UI_HOST_PORT:-4041}:4040"]
 
@@ -225,10 +288,15 @@ services:
         - airflow-pg-data:/var/lib/postgresql/data
       mem_limit: 256m
       healthcheck:
-        test: ["CMD-SHELL", "pg_isready -U airflow"]
+        test:
+          - CMD-SHELL
+          - >-
+            PGCONNECT_TIMEOUT=5 PGPASSWORD="$$POSTGRES_PASSWORD" psql
+            --no-password -h airflow-postgres -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc 'SELECT 1'
         interval: 10s
         timeout: 5s
         retries: 10
+        start_period: 40s
 
   airflow:
     build:
@@ -239,6 +307,7 @@ services:
     networks: [paytanja]
     depends_on:
       airflow-postgres: {condition: service_healthy}
+      iceberg-init: {condition: service_completed_successfully}
     env_file: [.env]
     group_add: ["${DOCKER_GID:-0}"]
     security_opt:
@@ -260,6 +329,19 @@ services:
       - ./airflow/dags:/opt/airflow/dags:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - airflow-logs:/opt/airflow/logs
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json, sys; from urllib.request import urlopen;
+          status = json.load(urlopen('http://127.0.0.1:8080/health', timeout=5));
+          sys.exit(not all(status.get(key, {}).get('status') == 'healthy' for key in ('metadatabase', 'scheduler')))
+      interval: 20s
+      timeout: 8s
+      retries: 12
+      start_period: 90s
 
 
 

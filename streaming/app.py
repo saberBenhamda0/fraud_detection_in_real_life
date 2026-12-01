@@ -7,8 +7,7 @@ import time
 
 from config.logging import configure_logging
 from config.settings import Settings
-from storage.cassandra_client import ensure_schema
-from storage.iceberg.ddl import apply_iceberg_ddl
+from storage.iceberg.readiness import require_gold_reference
 from streaming.rules.amount import unusual_amount_alerts
 from streaming.rules.burst import burst_alerts
 from streaming.rules.merchant import risky_merchant_alerts
@@ -43,10 +42,11 @@ def main() -> None:
     settings = Settings.from_env()
     configure_logging(settings)
     spark = build_session(settings, "paytanja-streaming")
-    logger.info("Ensuring Iceberg tables in %s", settings.iceberg_warehouse)
-    apply_iceberg_ddl(spark, settings)
-    logger.info("Ensuring Cassandra schema")
-    ensure_schema(settings)
+    try:
+        gold = require_gold_reference(spark, settings)
+    except Exception:
+        spark.stop()
+        raise
 
     def transactions(group_id: str):
         # Each query has its own Kafka source and checkpoint.
@@ -55,8 +55,6 @@ def main() -> None:
     def detection(group_id: str):
         return detection_frame(parse_transactions(transactions(group_id)))
 
-    # Batch read, not cache()/persist(). See docs/gold-refresh.md.
-    gold = spark.read.table(settings.gold_card_averages_table)
     watchlist = read_watchlist(spark, settings.watchlist_path)
 
     queries = [

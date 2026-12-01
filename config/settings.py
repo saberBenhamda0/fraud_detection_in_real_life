@@ -94,7 +94,7 @@ class Settings:
             cassandra_keyspace=_env("CASSANDRA_KEYSPACE", "paytanja"),
             cassandra_username=_env("CASSANDRA_USERNAME", ""),
             cassandra_password=_env("CASSANDRA_PASSWORD", ""),
-            cassandra_local_dc=_env("CASSANDRA_LOCAL_DC", "datacenter1"),
+            cassandra_local_dc=_env("CASSANDRA_LOCAL_DC", "dc_tanger"),
             cassandra_consistency=_env("CASSANDRA_CONSISTENCY", "LOCAL_ONE"),
             iceberg_catalog=_env("ICEBERG_CATALOG", "paytanja"),
             iceberg_warehouse=_env("ICEBERG_WAREHOUSE", "file:///opt/warehouse/iceberg"),
