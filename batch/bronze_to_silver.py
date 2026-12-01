@@ -19,6 +19,7 @@ from batch.common import day_bounds, ensure_silver, parse_date, silver_table
 from config.logging import configure_logging
 from config.settings import Settings
 from streaming.session import build_session
+from storage.iceberg.ddl import apply_iceberg_ddl
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ COLUMNS = (
 
 
 def run(spark, settings: Settings, day) -> None:
+    apply_iceberg_ddl(spark, settings)   # creates the tables if they don't exist
     ensure_silver(spark, settings)
     start, end = day_bounds(day)
     start_lit, end_lit = F.lit(start), F.lit(end)
