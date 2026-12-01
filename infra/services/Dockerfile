@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12.16-slim-trixie
 
 WORKDIR /opt/app
 COPY services/requirements.txt /tmp/requirements.txt

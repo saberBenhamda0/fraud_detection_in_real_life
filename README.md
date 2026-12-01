@@ -36,3 +36,87 @@ Avant toute recréation d'une installation existante, inventoriez les conteneurs
 - Si Spark écrivait dans `/warehouse/iceberg` ou `/checkpoints`, sauvegardez les données de chaque conteneur concerné avant de le recréer. Un catalogue Iceberg peut référencer les anciens chemins absolus. Vérifiez la lisibilité de ses snapshots et la compatibilité des checkpoints avant une reprise. Un déplacement de fichiers seul peut laisser des références Iceberg invalides ou faire redémarrer Spark sans ses offsets.
 
 Après cet inventaire, vérifiez en environnement de test les droits d'écriture et la reprise avec les mêmes volumes. Contrôlez les offsets et le quorum Kafka, les snapshots Iceberg, les checkpoints Spark, la réutilisation des JAR Ivy et la conservation des données Cassandra et PostgreSQL.
+
+## Soumission Spark
+
+Le service `streaming` appelle `infra/spark/submit-streaming.sh`. Le batch manuel se lance dans `spark-master` avec la commande suivante, une fois l'infrastructure prête.
+
+```powershell
+docker compose --env-file infra/.env -f infra/docker-compose.yaml exec spark-master /bin/bash /opt/app/infra/spark/submit-batch.sh
+```
+
+Airflow appelle ce même script de batch dans `spark-master` avec le traitement et la date logique demandés. Les trois modes partagent `infra/spark/submit.sh` et `infra/spark/spark-defaults.conf`. Modifiez les coordonnées Maven dans `spark-defaults.conf`. La variable `SPARK_PACKAGES` des anciennes configurations locales est devenue sans effet.
+
+### Vérifications expérimentales prévues en 02.7
+
+Construisez les images lors de la validation 02.7. Effectuez les sondes suivantes une fois les services d'infrastructure démarrés dans l'ordre prévu, avec un worker Spark enregistré et le topic de test ou de démonstration disponible.
+
+```powershell
+$dc = @('compose', '--env-file', 'infra/.env', '-f', 'infra/docker-compose.yaml', '--profile', 'pipeline', '--profile', 'airflow')
+docker @dc build spark-master spark-worker streaming producer api airflow
+docker @dc exec -T spark-master java -version
+docker @dc exec -T spark-master python3 --version
+docker @dc exec -T spark-master /opt/spark/bin/spark-submit --version
+docker @dc exec -T spark-worker python3 --version
+foreach ($service in @('spark-master', 'spark-worker')) {
+    docker @dc exec -T $service id
+    foreach ($path in @('/opt/warehouse', '/opt/checkpoints', '/root/.ivy2')) {
+        docker @dc exec -T $service test -w $path
+        if ($LASTEXITCODE -ne 0) { throw "$service cannot write to $path" }
+    }
+}
+docker @dc exec -T kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic transactions
+docker @dc exec -T cassandra cqlsh -e 'SELECT release_version, data_center FROM system.local;'
+docker @dc exec -T spark-master python3 -c "from config.settings import Settings; from storage.cassandra_client import connect, shutdown; print(connect(Settings.from_env()).execute('SELECT release_version FROM system.local').one()); shutdown()"
+docker @dc exec -T airflow-postgres psql -U airflow -d airflow -c 'SHOW server_version;'
+docker @dc exec -T airflow docker version
+docker @dc exec -T airflow airflow db check
+docker @dc exec -T airflow airflow dags list-import-errors
+docker @dc exec -T airflow airflow tasks render paytanja_daily bronze_to_silver 2026-12-01
+```
+
+La sonde suivante vérifie la résolution des JAR, lit au plus une ligne du topic configuré et crée une table Iceberg dans un espace de noms dédié à l'essai. Le batch manuel écrit dans la table. Le script streaming et une commande lancée depuis Airflow relisent ensuite la même ligne. Le script streaming utilise ici le master comme hôte du driver pour pouvoir être testé sans lancer le traitement de fraude.
+
+```powershell
+$namespace = 'compat_' + [guid]::NewGuid().ToString('N')
+$probePath = "/tmp/$namespace.py"
+@'
+import sys
+from config.settings import Settings
+from streaming.session import build_session
+
+mode, namespace = sys.argv[1:]
+settings = Settings.from_env()
+spark = build_session(settings, "paytanja-compat")
+try:
+    catalog = spark.catalog.currentCatalog()
+    assert catalog == settings.iceberg_catalog
+    assert spark.conf.get(f"spark.sql.catalog.{catalog}.warehouse") == settings.iceberg_warehouse
+    assert spark.conf.get("spark.sql.session.timeZone") == "UTC"
+    print(spark.version, spark.sparkContext.master, catalog, spark.conf.get("spark.jars.ivy"))
+    loader = spark._jvm.java.lang.Thread.currentThread().getContextClassLoader()
+    for name in ("org.apache.spark.sql.kafka010.KafkaSourceProvider",
+                 "org.apache.kafka.clients.consumer.KafkaConsumer",
+                 "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions"):
+        print(name, loader.loadClass(name).getProtectionDomain().getCodeSource().getLocation())
+    table = f"{catalog}.{namespace}.probe"
+    if mode == "write":
+        events = (spark.read.format("kafka")
+                  .option("kafka.bootstrap.servers", settings.kafka_bootstrap_servers)
+                  .option("subscribe", settings.kafka_transactions_topic)
+                  .option("startingOffsets", "earliest").option("endingOffsets", "latest").load())
+        print("Kafka rows sampled", events.select("partition").limit(1).count())
+        spark.sql(f"CREATE NAMESPACE {catalog}.{namespace}")
+        spark.sql(f"CREATE TABLE {table} (id INT, status STRING) USING iceberg")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'before')")
+        spark.sql(f"MERGE INTO {table} t USING (SELECT 1 AS id, 'after' AS status) s "
+                  "ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.status = s.status")
+    assert [(row.id, row.status) for row in spark.table(table).collect()] == [(1, "after")]
+finally:
+    spark.stop()
+'@ | docker @dc exec -T spark-master python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read())' $probePath
+docker @dc exec -T spark-master /bin/bash /opt/app/infra/spark/submit-batch.sh $probePath write $namespace
+docker @dc exec -T -e "SPARK_APP=$probePath" -e SPARK_DRIVER_HOST=spark-master spark-master /bin/bash /opt/app/infra/spark/submit-streaming.sh read $namespace
+$masterId = docker @dc ps -q spark-master
+docker @dc exec -T airflow docker exec $masterId /bin/bash /opt/app/infra/spark/submit-batch.sh $probePath read $namespace
+```

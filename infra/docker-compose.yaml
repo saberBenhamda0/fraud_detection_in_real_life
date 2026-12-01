@@ -45,6 +45,7 @@ x-spark-common: &spark-common
     - ../storage:/opt/app/storage:ro
     - ../config:/opt/app/config:ro
     - ../schemas:/opt/app/schemas:ro
+    - ./spark/submit.sh:/opt/app/infra/spark/submit.sh:ro
     - ./spark/submit-streaming.sh:/opt/app/infra/spark/submit-streaming.sh:ro
     - ./spark/submit-batch.sh:/opt/app/infra/spark/submit-batch.sh:ro
     - warehouse:/opt/warehouse
@@ -87,7 +88,7 @@ services:
 
 
   kafka-ui:
-    image: ghcr.io/kafbat/kafka-ui:latest   # pin a specific version
+    image: ghcr.io/kafbat/kafka-ui:v1.5.1
     profiles: [kafka-ui]
     networks: [paytanja]
     depends_on:
@@ -112,7 +113,7 @@ services:
     restart: "no"
 
   cassandra:
-    image: ${CASSANDRA_IMAGE:-cassandra:5.0}
+    image: ${CASSANDRA_IMAGE:-cassandra:5.0.9}
     networks: [paytanja]
     ports: ["${CASSANDRA_HOST_PORT:-9042}:9042"]
     environment:
@@ -131,7 +132,7 @@ services:
       start_period: 40s
 
   cassandra-init:
-    image: ${CASSANDRA_IMAGE:-cassandra:5.0}
+    image: ${CASSANDRA_IMAGE:-cassandra:5.0.9}
     networks: [paytanja]
     depends_on:
       cassandra: {condition: service_healthy}
@@ -213,7 +214,7 @@ services:
     ports: ["${SPARK_STREAMING_UI_HOST_PORT:-4041}:4040"]
 
   airflow-postgres:
-      image: postgres:16-alpine
+      image: postgres:16.16-alpine3.24
       profiles: [airflow]
       networks: [paytanja]
       environment:

@@ -22,9 +22,7 @@ SPARK_SUBMIT = (
     '    echo "Expected one running spark-master in project $PAYTANJA_COMPOSE_PROJECT" >&2\n'
     "    exit 1\n"
     "fi\n"
-    'docker exec "$spark_container" /opt/spark/bin/spark-submit '
-    "--packages ${SPARK_PACKAGES} "
-    "--conf spark.driver.host=spark-master "
+    'docker exec "$spark_container" /bin/bash /opt/app/infra/spark/submit-batch.sh '
 )
 
 default_args = {
