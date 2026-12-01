@@ -2,6 +2,7 @@ name: paytanja
 
 x-kafka-common: &kafka-common
   image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
+  profiles: [kafka, kafka-ui, pipeline]
   networks: [paytanja]
   environment: &kafka-env
     CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set KAFKA_CLUSTER_ID in infra/.env}
@@ -13,7 +14,7 @@ x-kafka-common: &kafka-common
     KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
     KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
     KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
-    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_MIN_INSYNC_REPLICAS: ${KAFKA_MIN_INSYNC_REPLICAS:-2}
     KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
   healthcheck:
@@ -47,63 +48,58 @@ x-spark-common: &spark-common
 services:
   kafka-1:
     <<: *kafka-common
-    container_name: kafka-1
     hostname: kafka-1
-    ports: ["19092:19092"]
+    ports: ["${KAFKA_1_HOST_PORT:-19092}:19092"]
     environment:
       <<: *kafka-env
       KAFKA_NODE_ID: 1
       KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19092
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:19092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:${KAFKA_1_HOST_PORT:-19092}
     volumes: [kafka-1-data:/var/lib/kafka/data]
 
   kafka-2:
     <<: *kafka-common
-    container_name: kafka-2
     hostname: kafka-2
-    ports: ["19093:19093"]
+    ports: ["${KAFKA_2_HOST_PORT:-19093}:19093"]
     environment:
       <<: *kafka-env
       KAFKA_NODE_ID: 2
       KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:19093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:${KAFKA_2_HOST_PORT:-19093}
     volumes: [kafka-2-data:/var/lib/kafka/data]
 
   kafka-3:
     <<: *kafka-common
-    container_name: kafka-3
     hostname: kafka-3
-    ports: ["19094:19094"]
+    ports: ["${KAFKA_3_HOST_PORT:-19094}:19094"]
     environment:
       <<: *kafka-env
       KAFKA_NODE_ID: 3
       KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19094
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:19094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:${KAFKA_3_HOST_PORT:-19094}
     volumes: [kafka-3-data:/var/lib/kafka/data]
 
 
   kafka-ui:
     image: ghcr.io/kafbat/kafka-ui:latest   # pin a specific version
-    container_name: kafka-ui
+    profiles: [kafka-ui]
     networks: [paytanja]
     depends_on:
       kafka-1: {condition: service_healthy}
-    ports: ["8088:8080"]
+    ports: ["${KAFKA_UI_HOST_PORT:-8088}:8080"]
     environment:
       KAFKA_CLUSTERS_0_NAME: paytanja
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
 
   kafka-init:
     image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
-    container_name: kafka-init
+    profiles: [kafka, kafka-ui, pipeline]
     networks: [paytanja]
     depends_on:
       kafka-1: {condition: service_healthy}
       kafka-2: {condition: service_healthy}
       kafka-3: {condition: service_healthy}
     env_file: [.env]
-    environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
     volumes:
       - ./kafka/create-topics.sh:/init-topics.sh:ro
     entrypoint: ["/bin/bash", "/init-topics.sh"]
@@ -111,9 +107,8 @@ services:
 
   cassandra:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0}
-    container_name: cassandra
     networks: [paytanja]
-    ports: ["9042:9042"]
+    ports: ["${CASSANDRA_HOST_PORT:-9042}:9042"]
     environment:
       CASSANDRA_CLUSTER_NAME: paytanja-dev
       CASSANDRA_DC: dc1
@@ -131,7 +126,6 @@ services:
 
   cassandra-init:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0}
-    container_name: cassandra-init
     networks: [paytanja]
     depends_on:
       cassandra: {condition: service_healthy}
@@ -143,10 +137,10 @@ services:
     restart: "no"
 
   producer:
+    profiles: [pipeline]
     build:
       context: ..
       dockerfile: infra/producer/Dockerfile
-    container_name: producer
     networks: [paytanja]
     env_file: [.env]
     depends_on:
@@ -162,13 +156,12 @@ services:
     build:
       context: ..
       dockerfile: infra/services/Dockerfile
-    container_name: api
     networks: [paytanja]
     env_file: [.env]
     depends_on:
       cassandra-init:
         condition: service_completed_successfully
-    ports: ["8000:8000"]
+    ports: ["${API_HOST_PORT:-8000}:8000"]
     volumes:
       - ../config:/opt/app/config:ro
       - ../services:/opt/app/services:ro
@@ -177,25 +170,26 @@ services:
 
   spark-master:
     <<: *spark-common
-    container_name: spark-master
     hostname: spark-master
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
-    ports: ["8080:8080", "7077:7077", "4040:4040"]
+    ports:
+      - "${SPARK_MASTER_UI_HOST_PORT:-8080}:8080"
+      - "${SPARK_MASTER_HOST_PORT:-7077}:7077"
+      - "${SPARK_BATCH_UI_HOST_PORT:-4040}:4040"
 
   spark-worker:
     <<: *spark-common
-    container_name: spark-worker
     hostname: spark-worker
     depends_on: [spark-master]
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     environment:
       SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
       SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
-    ports: ["8081:8081"]
+    ports: ["${SPARK_WORKER_UI_HOST_PORT:-8081}:8081"]
 
   streaming:
     <<: *spark-common
-    container_name: spark-streaming
+    profiles: [pipeline]
     hostname: spark-streaming
     depends_on:
       spark-master:
@@ -209,11 +203,11 @@ services:
       cassandra:
         condition: service_healthy
     command: ["/bin/bash", "/opt/app/infra/spark/submit-streaming.sh"]
-    ports: ["4041:4040"]
+    ports: ["${SPARK_STREAMING_UI_HOST_PORT:-4041}:4040"]
 
   airflow-postgres:
       image: postgres:16-alpine
-      container_name: airflow-postgres
+      profiles: [airflow]
       networks: [paytanja]
       environment:
         POSTGRES_USER: airflow
@@ -233,7 +227,7 @@ services:
       context: ./airflow
       args:
         AIRFLOW_IMAGE: ${AIRFLOW_IMAGE:-apache/airflow:2.10.4}
-    container_name: airflow
+    profiles: [airflow]
     networks: [paytanja]
     depends_on:
       airflow-postgres: {condition: service_healthy}
@@ -242,6 +236,8 @@ services:
     security_opt:
       - label=disable
     environment:
+      PAYTANJA_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in infra/.env}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in infra/.env}
@@ -249,7 +245,7 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-postgres/airflow
       AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 30
     entrypoint: ["/bin/bash", "/entrypoint.sh"]
-    ports: ["8082:8080"]
+    ports: ["${AIRFLOW_HOST_PORT:-8082}:8080"]
     mem_limit: 1536m
     volumes:
       - ./airflow/entrypoint.sh:/entrypoint.sh:ro
@@ -261,7 +257,6 @@ services:
 
 networks:
   paytanja:
-    name: paytanja
 
 volumes:
   kafka-1-data:

@@ -2,7 +2,7 @@
 # Create the replicated Kafka topics. Safe to run more than once.
 set -euo pipefail
 
-BOOTSTRAP="${KAFKA_BOOTSTRAP_SERVERS:-kafka-1:19092}"
+BOOTSTRAP="${KAFKA_BOOTSTRAP_SERVERS:-kafka-1:9092,kafka-2:9092,kafka-3:9092}"
 PARTITIONS="${KAFKA_TRANSACTIONS_PARTITIONS:-6}"
 REPLICATION="${KAFKA_REPLICATION_FACTOR:-3}"
 TRANSACTIONS_TOPIC="${KAFKA_TRANSACTIONS_TOPIC:-transactions}"

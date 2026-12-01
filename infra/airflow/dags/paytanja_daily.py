@@ -13,7 +13,16 @@ from airflow import DAG
 from airflow.operators.bash import BashOperator
 
 SPARK_SUBMIT = (
-    "docker exec spark-master /opt/spark/bin/spark-submit "
+    "set -e\n"
+    'spark_container="$(docker ps --quiet '
+    '--filter "label=com.docker.compose.project=${PAYTANJA_COMPOSE_PROJECT:?Missing Compose project}" '
+    '--filter "label=com.docker.compose.service=spark-master" '
+    '--filter "label=com.docker.compose.oneoff=False")"\n'
+    'if [[ -z "$spark_container" || "$spark_container" == *$\'\\n\'* ]]; then\n'
+    '    echo "Expected one running spark-master in project $PAYTANJA_COMPOSE_PROJECT" >&2\n'
+    "    exit 1\n"
+    "fi\n"
+    'docker exec "$spark_container" /opt/spark/bin/spark-submit '
     "--packages ${SPARK_PACKAGES} "
     "--conf spark.driver.host=spark-master "
 )
