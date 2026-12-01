@@ -55,23 +55,26 @@ def main() -> None:
     def detection(group_id: str):
         return detection_frame(parse_transactions(transactions(group_id)))
 
-    watchlist = read_watchlist(spark, settings.watchlist_path)
+    watchlist = read_watchlist(spark, settings.watchlist_path) if settings.enable_bonus_rules else None
 
     queries = [
         start_transaction_sink(spark, parse_transactions(transactions("paytanja-transactions")), settings),
         start_alert_query(unusual_amount_alerts(detection("paytanja-rule-amount"), gold, settings), settings, "rule-amount"),
         start_alert_query(burst_alerts(detection("paytanja-rule-burst"), settings), settings, "rule-burst"),
-        start_alert_query(
-            impossible_travel_alerts(detection("paytanja-rule-travel"), settings),
-            settings,
-            "rule-travel",
-        ),
-        start_alert_query(
-            risky_merchant_alerts(detection("paytanja-rule-merchant"), watchlist, settings),
-            settings,
-            "rule-merchant",
-        ),
     ]
+    if settings.enable_bonus_rules:
+        queries.extend([
+            start_alert_query(
+                impossible_travel_alerts(detection("paytanja-rule-travel"), settings),
+                settings,
+                "rule-travel",
+            ),
+            start_alert_query(
+                risky_merchant_alerts(detection("paytanja-rule-merchant"), watchlist, settings),
+                settings,
+                "rule-merchant",
+            ),
+        ])
     alert_raw = kafka_source(spark, settings, settings.kafka_alerts_topic, "paytanja-alerts-archive")
     queries.append(start_alert_archive(spark, parse_alerts(alert_raw), settings))
 

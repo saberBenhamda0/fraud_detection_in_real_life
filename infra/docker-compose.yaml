@@ -4,7 +4,10 @@ x-kafka-common: &kafka-common
   image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
   profiles: [kafka, kafka-ui, pipeline]
   networks: [paytanja]
+  mem_limit: ${KAFKA_BROKER_MEMORY_LIMIT:-640m}
+  cpus: ${KAFKA_BROKER_CPUS:-0.75}
   environment: &kafka-env
+    KAFKA_HEAP_OPTS: "-Xms${KAFKA_HEAP_MIN:-192m} -Xmx${KAFKA_HEAP_MAX:-320m}"
     CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set KAFKA_CLUSTER_ID in infra/.env}
     KAFKA_PROCESS_ROLES: broker,controller
     KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
@@ -20,7 +23,7 @@ x-kafka-common: &kafka-common
     KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
   healthcheck:
-    test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "127.0.0.1:9092", "--list"]
+    test: ["CMD", "env", "KAFKA_HEAP_OPTS=-Xms32m -Xmx128m", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "127.0.0.1:9092", "--list"]
     interval: 30s
     timeout: 15s
     retries: 8
@@ -43,6 +46,9 @@ x-spark-common: &spark-common
   env_file: [.env]
   environment: &spark-storage-env
     <<: *cassandra-client-env
+    SPARK_DAEMON_MEMORY: ${SPARK_DAEMON_MEMORY:-256m}
+    SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-640m}
+    SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:-640m}
     # Keep these paths on the named volumes even if an older .env is used.
     ICEBERG_WAREHOUSE: file:///opt/warehouse/iceberg
     CHECKPOINT_DIR: /opt/checkpoints
@@ -101,10 +107,13 @@ services:
     image: ghcr.io/kafbat/kafka-ui:v1.5.1
     profiles: [kafka-ui]
     networks: [paytanja]
+    mem_limit: ${KAFKA_UI_MEMORY_LIMIT:-512m}
+    cpus: 0.5
     depends_on:
       kafka-init: {condition: service_completed_successfully}
     ports: ["${KAFKA_UI_HOST_PORT:-8088}:8080"]
     environment:
+      JAVA_TOOL_OPTIONS: "-Xms64m -Xmx256m"
       KAFKA_CLUSTERS_0_NAME: paytanja
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
 
@@ -112,11 +121,15 @@ services:
     image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
     profiles: [kafka, kafka-ui, pipeline]
     networks: [paytanja]
+    mem_limit: 320m
+    cpus: 0.5
     depends_on:
       kafka-1: {condition: service_healthy}
       kafka-2: {condition: service_healthy}
       kafka-3: {condition: service_healthy}
     env_file: [.env]
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms32m -Xmx192m"
     volumes:
       - ./kafka/create-topics.sh:/init-topics.sh:ro
     entrypoint: ["/bin/bash", "/init-topics.sh"]
@@ -125,13 +138,15 @@ services:
   cassandra:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0.9}
     networks: [paytanja]
+    mem_limit: ${CASSANDRA_MEMORY_LIMIT:-1024m}
+    cpus: 1.0
     ports: ["${CASSANDRA_HOST_PORT:-9042}:9042"]
     environment:
       CASSANDRA_CLUSTER_NAME: paytanja-dev
       CASSANDRA_DC: *cassandra-dc
       CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
-      MAX_HEAP_SIZE: 512M
-      HEAP_NEWSIZE: 128M
+      MAX_HEAP_SIZE: ${CASSANDRA_HEAP:-512M}
+      MAX_DIRECT_MEMORY_SIZE: ${CASSANDRA_DIRECT_MEMORY:-192M}
     volumes:
       - cassandra-data:/var/lib/cassandra
     healthcheck:
@@ -152,6 +167,8 @@ services:
   cassandra-init:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0.9}
     networks: [paytanja]
+    mem_limit: 192m
+    cpus: 0.5
     depends_on:
       cassandra: {condition: service_healthy}
     env_file: [.env]
@@ -169,7 +186,11 @@ services:
       context: ..
       dockerfile: infra/producer/Dockerfile
     networks: [paytanja]
+    mem_limit: 160m
+    cpus: 0.5
     env_file: [.env]
+    environment:
+      PRODUCER_RATE: ${PRODUCER_RATE:-25}
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -184,8 +205,12 @@ services:
       context: ..
       dockerfile: infra/services/Dockerfile
     networks: [paytanja]
+    mem_limit: 224m
+    cpus: 0.5
     env_file: [.env]
-    environment: *cassandra-client-env
+    environment:
+      <<: *cassandra-client-env
+      WEB_CONCURRENCY: "1"
     depends_on:
       cassandra-init:
         condition: service_completed_successfully
@@ -205,6 +230,8 @@ services:
   spark-master:
     <<: *spark-common
     hostname: spark-master
+    mem_limit: ${SPARK_MASTER_MEMORY_LIMIT:-1536m}
+    cpus: ${SPARK_MASTER_CPUS:-1.0}
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
     ports:
       - "${SPARK_MASTER_UI_HOST_PORT:-8080}:8080"
@@ -220,13 +247,15 @@ services:
   spark-worker:
     <<: *spark-common
     hostname: spark-worker
+    mem_limit: ${SPARK_WORKER_MEMORY_LIMIT:-2432m}
+    cpus: ${SPARK_WORKER_CORES:-2}
     depends_on:
       spark-master: {condition: service_healthy}
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     environment:
       <<: *spark-storage-env
       SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
-      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1280m}
     ports: ["${SPARK_WORKER_UI_HOST_PORT:-8081}:8081"]
     healthcheck:
       test: ["CMD", "python3", "/opt/app/infra/spark/healthcheck.py", "worker"]
@@ -237,6 +266,8 @@ services:
 
   iceberg-init:
     <<: *spark-common
+    mem_limit: ${SPARK_INIT_MEMORY_LIMIT:-1152m}
+    cpus: 0.75
     depends_on:
       spark-worker: {condition: service_healthy}
     environment:
@@ -247,6 +278,8 @@ services:
 
   gold-check:
     <<: *spark-common
+    mem_limit: ${SPARK_INIT_MEMORY_LIMIT:-1152m}
+    cpus: 0.75
     profiles: [pipeline]
     depends_on:
       iceberg-init: {condition: service_completed_successfully}
@@ -260,6 +293,12 @@ services:
     <<: *spark-common
     profiles: [pipeline]
     hostname: spark-streaming
+    mem_limit: ${SPARK_STREAMING_MEMORY_LIMIT:-1152m}
+    cpus: ${SPARK_STREAMING_CPUS:-1.0}
+    environment:
+      <<: *spark-storage-env
+      STREAM_TRIGGER: ${STREAM_TRIGGER:-2 seconds}
+      STREAM_ENABLE_BONUS_RULES: ${STREAM_ENABLE_BONUS_RULES:-false}
     depends_on:
       spark-master:
         condition: service_healthy
@@ -287,6 +326,8 @@ services:
       volumes:
         - airflow-pg-data:/var/lib/postgresql/data
       mem_limit: 256m
+      cpus: 0.5
+      command: ["postgres", "-c", "shared_buffers=32MB", "-c", "work_mem=2MB"]
       healthcheck:
         test:
           - CMD-SHELL
@@ -316,14 +357,20 @@ services:
       PAYTANJA_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME}
       AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in infra/.env}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "1"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in infra/.env}
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?set AIRFLOW_SECRET_KEY in infra/.env}
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-postgres/airflow
       AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 30
+      AIRFLOW__SCHEDULER__MAX_TIS_PER_QUERY: "0"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
     entrypoint: ["/bin/bash", "/entrypoint.sh"]
     ports: ["${AIRFLOW_HOST_PORT:-8082}:8080"]
-    mem_limit: 1536m
+    mem_limit: ${AIRFLOW_MEMORY_LIMIT:-1280m}
+    cpus: ${AIRFLOW_CPUS:-1.0}
     volumes:
       - ./airflow/entrypoint.sh:/entrypoint.sh:ro
       - ./airflow/dags:/opt/airflow/dags:ro

@@ -51,6 +51,7 @@ class Settings:
     api_host: str
     api_port: int
     history_limit: int
+    enable_bonus_rules: bool = False
 
     @property
     def cassandra_points(self) -> list[str]:
@@ -74,6 +75,9 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        bonus_rules = _env("STREAM_ENABLE_BONUS_RULES", "false").strip().lower()
+        if bonus_rules not in ("true", "false"):
+            raise ValueError("STREAM_ENABLE_BONUS_RULES must be true or false")
         watchlist = _env(
             "WATCHLIST_PATH",
             str(REPO_ROOT / "schemas" / "risky_merchants.json"),
@@ -101,18 +105,19 @@ class Settings:
             checkpoint_dir=_env("CHECKPOINT_DIR", "/opt/checkpoints"),
             spark_master=_env("SPARK_MASTER", "spark://spark-master:7077"),
             watermark_delay=_env("STREAM_WATERMARK", "1 minute"),
-            trigger_interval=_env("STREAM_TRIGGER", "15 seconds"),
+            trigger_interval=_env("STREAM_TRIGGER", "2 seconds"),
             unusual_amount_multiplier=float(_env("UNUSUAL_AMOUNT_MULTIPLIER", "10")),
             burst_threshold=int(_env("BURST_THRESHOLD", "5")),
             burst_window=_env("BURST_WINDOW", "1 minute"),
             travel_distance_km=float(_env("TRAVEL_DISTANCE_KM", "300")),
             travel_max_minutes=int(_env("TRAVEL_MAX_MINUTES", "30")),
             batch_lookback_days=int(_env("BATCH_LOOKBACK_DAYS", "30")),
-            producer_rate=float(_env("PRODUCER_RATE", "5")),
+            producer_rate=float(_env("PRODUCER_RATE", "25")),
             producer_inject_every=int(_env("PRODUCER_INJECT_EVERY", "40")),
             producer_card_count=int(_env("PRODUCER_CARD_COUNT", "40")),
             watchlist_path=watchlist,
             api_host=_env("API_HOST", "0.0.0.0"),
             api_port=int(_env("API_PORT", "8000")),
             history_limit=int(_env("HISTORY_LIMIT", "20")),
+            enable_bonus_rules=bonus_rules == "true",
         )

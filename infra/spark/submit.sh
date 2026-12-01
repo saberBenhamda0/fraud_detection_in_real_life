@@ -38,8 +38,8 @@ exec /opt/spark/bin/spark-submit \
   --deploy-mode client \
   --conf "spark.driver.host=${DRIVER_HOST}" \
   --conf spark.driver.bindAddress=0.0.0.0 \
-  --conf spark.driver.memory=1g \
-  --conf spark.executor.memory=1g \
+  --driver-memory "${SPARK_DRIVER_MEMORY:-640m}" \
+  --executor-memory "${SPARK_EXECUTOR_MEMORY:-640m}" \
   --conf spark.executor.cores=1 \
   --conf spark.cores.max=1 \
   --conf "spark.sql.catalog.${CATALOG}=org.apache.iceberg.spark.SparkCatalog" \

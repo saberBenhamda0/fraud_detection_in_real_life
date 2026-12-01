@@ -39,6 +39,8 @@ Après cet inventaire, vérifiez en environnement de test les droits d'écriture
 
 ## Démarrage progressif prévu en 02.7
 
+Les valeurs par défaut ciblent les ressources limitées. Consulter le [budget mémoire, les réglages et le protocole de mesure](docs/resources.md) avant de lancer un palier. Sur une installation antérieure à 02.6, reprendre les valeurs de référence documentées pour le worker Spark, le déclenchement du streaming et le débit du producteur.
+
 Pour une installation existante, terminer l'inventaire et le [diagnostic Cassandra](docs/cassandra.md) avant de recréer des conteneurs. Exécuter les paliers un à un. Les commandes `up --wait` doivent réussir avant de continuer. Pour chaque tâche d'initialisation, vérifier `Exited (0)` avec `ps -a`. Attendre la fin de la tâche si elle est encore en cours, puis consulter ses logs en cas d'échec ou d'attente prolongée.
 
 ```powershell
@@ -98,11 +100,14 @@ Airflow appelle ce même script de batch dans `spark-master` avec le traitement 
 
 ### Vérifications expérimentales prévues en 02.7
 
-Construisez les images lors de la validation 02.7. Effectuez les sondes suivantes une fois les services d'infrastructure démarrés dans l'ordre prévu, avec un worker Spark enregistré et le topic de test ou de démonstration disponible.
+Construisez les images une à une lors de la validation 02.7. Effectuez ensuite les sondes une fois les services d'infrastructure démarrés dans l'ordre prévu, avec un worker Spark enregistré et le topic de test ou de démonstration disponible.
 
 ```powershell
 $dc = @('compose', '--env-file', 'infra/.env', '-f', 'infra/docker-compose.yaml', '--profile', 'pipeline', '--profile', 'airflow')
-docker @dc build spark-master spark-worker streaming producer api airflow
+foreach ($service in @('spark-master', 'spark-worker', 'iceberg-init', 'gold-check', 'streaming', 'producer', 'api', 'airflow')) {
+    docker @dc build $service
+    if ($LASTEXITCODE -ne 0) { throw "Build failed for $service" }
+}
 docker @dc exec -T spark-master java -version
 docker @dc exec -T spark-master python3 --version
 docker @dc exec -T spark-master /opt/spark/bin/spark-submit --version
