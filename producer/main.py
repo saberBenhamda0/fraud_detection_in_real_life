@@ -8,13 +8,44 @@ import random
 import signal
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+
+from confluent_kafka import KafkaError, KafkaException, Message, Producer
 
 from config.logging import configure_logging
 from config.settings import Settings
 from producer.generator import REQUIRED_FIELDS, build_catalog, next_batch
 
+QUEUE_MAX_ATTEMPTS = 5
+QUEUE_POLL_TIMEOUT_SECONDS = 0.1
+FLUSH_TIMEOUT_SECONDS = 5.0
+
 logger = logging.getLogger(__name__)
 _running = True
+
+
+@dataclass
+class _Deliveries:
+    submitted: int = 0
+    confirmed: int = 0
+    failed: int = 0
+
+    def on_delivery(self, transaction_id: str, error: KafkaError | None, _message: Message) -> None:
+        if error is None:
+            self.confirmed += 1
+        else:
+            self.failed += 1
+            logger.error(
+                "Kafka delivery failed transaction_id=%s error=%s code=%s",
+                transaction_id,
+                error.name(),
+                error.code(),
+            )
+
+    def raise_if_failed(self) -> None:
+        if self.failed:
+            raise RuntimeError(f"Kafka reported {self.failed} failed transaction deliveries")
 
 
 def _stop(_signum, _frame) -> None:
@@ -23,19 +54,54 @@ def _stop(_signum, _frame) -> None:
     logger.info("Stopping producer")
 
 
-def _producer(settings: Settings):
-    from kafka import KafkaProducer
-
-    return KafkaProducer(
-        bootstrap_servers=[
-            server.strip() for server in settings.kafka_bootstrap_servers.split(",") if server.strip()
-        ],
-        key_serializer=lambda key: key.encode("utf-8"),
-        value_serializer=lambda value: json.dumps(value).encode("utf-8"),
-        acks="all",
-        retries=5,
-        linger_ms=50,
+def _producer(settings: Settings) -> Producer:
+    servers = ",".join(
+        server.strip() for server in settings.kafka_bootstrap_servers.split(",") if server.strip()
     )
+    return Producer({
+        "bootstrap.servers": servers,
+        "acks": "all",
+        "enable.idempotence": True,
+        "linger.ms": 50,
+    })
+
+
+def _enqueue(
+    producer: Producer,
+    topic: str,
+    transaction: dict,
+    deliveries: _Deliveries,
+    clock: Callable[[], float],
+) -> float:
+    """Queue a transaction and return the start time of the successful attempt."""
+    missing = [field for field in REQUIRED_FIELDS if field not in transaction]
+    if missing:
+        raise RuntimeError(f"Generator emitted a contract gap: {missing}")
+
+    transaction_id = transaction["transaction_id"]
+    key = transaction["card_id"].encode("utf-8")
+    value = json.dumps(transaction).encode("utf-8")
+    on_delivery = partial(deliveries.on_delivery, transaction_id)
+
+    for attempt in range(1, QUEUE_MAX_ATTEMPTS + 1):
+        started_at = clock()
+        try:
+            producer.produce(topic, key=key, value=value, on_delivery=on_delivery)
+            break
+        except BufferError:
+            if attempt < QUEUE_MAX_ATTEMPTS:
+                producer.poll(QUEUE_POLL_TIMEOUT_SECONDS)
+                deliveries.raise_if_failed()
+        except KafkaException as error:
+            raise RuntimeError(f"Kafka rejected transaction_id={transaction_id} before enqueue") from error
+    else:
+        raise RuntimeError(
+            f"Kafka queue remained full after {QUEUE_MAX_ATTEMPTS} attempts "
+            f"for transaction_id={transaction_id}"
+        )
+
+    deliveries.submitted += 1
+    return started_at
 
 
 def main(
@@ -50,57 +116,56 @@ def main(
 
     cards, merchants, risky_ids = build_catalog(settings)
     rng = random.Random()
+    deliveries = _Deliveries()
     producer = _producer(settings)
-    logger.info(
-        "Publishing to %s at a target of %s transactions/s",
-        settings.kafka_transactions_topic,
-        settings.producer_rate,
-    )
-
-    rate = settings.producer_rate
-    interval = 1.0 / rate if rate > 0 else 0.0
-    next_send_at = clock()
-    sequence = 0
-    queued_count = 0
-    while _running:
-        sequence += 1
-        batch = next_batch(
-            rng,
-            sequence,
-            cards,
-            merchants,
-            risky_ids,
-            settings.producer_inject_every,
-        )
-        for transaction in batch:
-            missing = [field for field in REQUIRED_FIELDS if field not in transaction]
-            if missing:
-                raise RuntimeError(f"Generator emitted a contract gap: {missing}")
-            if interval:
-                delay = next_send_at - clock()
-                if delay > 0:
-                    sleep(delay)
-                # Count send time toward the interval and avoid catch-up bursts after a stall.
-                next_send_at = clock() + interval
-            producer.send(
-                settings.kafka_transactions_topic,
-                key=transaction["card_id"],
-                value=transaction,
+    try:
+        rate = settings.producer_rate
+        logger.info("Publishing to %s at a target of %s transactions/s", settings.kafka_transactions_topic, rate)
+        interval = 1.0 / rate if rate > 0 else 0.0
+        next_send_at = clock()
+        sequence = 0
+        while _running:
+            sequence += 1
+            batch = next_batch(
+                rng,
+                sequence,
+                cards,
+                merchants,
+                risky_ids,
+                settings.producer_inject_every,
             )
-            queued_count += 1
-            if transaction["fraude_injectee"]:
-                logger.info(
-                    "Planted evaluation event card=%s amount=%s city=%s",
-                    transaction["card_id"],
-                    transaction["amount"],
-                    transaction["city"],
-                )
-        if sequence % 20 == 0:
-            producer.flush()
-            logger.info("Queued %s transactions", queued_count)
+            for transaction in batch:
+                if interval:
+                    delay = next_send_at - clock()
+                    if delay > 0:
+                        sleep(delay)
+                # Pace successful enqueue attempts, including after a queue-full wait.
+                next_send_at = _enqueue(
+                    producer, settings.kafka_transactions_topic, transaction, deliveries, clock
+                ) + interval
+                producer.poll(0)
+                deliveries.raise_if_failed()
+                if transaction["fraude_injectee"]:
+                    logger.info(
+                        "Planted evaluation event card=%s amount=%s city=%s",
+                        transaction["card_id"],
+                        transaction["amount"],
+                        transaction["city"],
+                    )
+    finally:
+        pending = producer.flush(FLUSH_TIMEOUT_SECONDS)
+        log_summary = logger.error if pending or deliveries.failed else logger.info
+        log_summary(
+            "Kafka delivery summary submitted=%d confirmed=%d failed=%d pending=%d",
+            deliveries.submitted,
+            deliveries.confirmed,
+            deliveries.failed,
+            pending,
+        )
 
-    producer.flush()
-    producer.close()
+    if pending:
+        raise RuntimeError(f"Kafka shutdown left {pending} unfinished transaction deliveries")
+    deliveries.raise_if_failed()
 
 
 if __name__ == "__main__":
