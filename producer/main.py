@@ -7,6 +7,7 @@ import logging
 import random
 import signal
 import time
+from collections.abc import Callable
 
 from config.logging import configure_logging
 from config.settings import Settings
@@ -37,7 +38,11 @@ def _producer(settings: Settings):
     )
 
 
-def main() -> None:
+def main(
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
     settings = Settings.from_env()
     configure_logging(settings)
     signal.signal(signal.SIGTERM, _stop)
@@ -47,12 +52,16 @@ def main() -> None:
     rng = random.Random()
     producer = _producer(settings)
     logger.info(
-        "Publishing to %s at %s events/s",
+        "Publishing to %s at a target of %s transactions/s",
         settings.kafka_transactions_topic,
         settings.producer_rate,
     )
 
+    rate = settings.producer_rate
+    interval = 1.0 / rate if rate > 0 else 0.0
+    next_send_at = clock()
     sequence = 0
+    queued_count = 0
     while _running:
         sequence += 1
         batch = next_batch(
@@ -67,11 +76,18 @@ def main() -> None:
             missing = [field for field in REQUIRED_FIELDS if field not in transaction]
             if missing:
                 raise RuntimeError(f"Generator emitted a contract gap: {missing}")
+            if interval:
+                delay = next_send_at - clock()
+                if delay > 0:
+                    sleep(delay)
+                # Count send time toward the interval and avoid catch-up bursts after a stall.
+                next_send_at = clock() + interval
             producer.send(
                 settings.kafka_transactions_topic,
                 key=transaction["card_id"],
                 value=transaction,
             )
+            queued_count += 1
             if transaction["fraude_injectee"]:
                 logger.info(
                     "Planted evaluation event card=%s amount=%s city=%s",
@@ -81,9 +97,7 @@ def main() -> None:
                 )
         if sequence % 20 == 0:
             producer.flush()
-            logger.info("Sent %s batches", sequence)
-        if settings.producer_rate > 0:
-            time.sleep(len(batch) / settings.producer_rate)
+            logger.info("Queued %s transactions", queued_count)
 
     producer.flush()
     producer.close()
