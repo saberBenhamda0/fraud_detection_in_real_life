@@ -1,0 +1,2 @@
+-r producer/requirements.txt
+pytest==9.2.0
