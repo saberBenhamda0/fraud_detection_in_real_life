@@ -1,0 +1,16 @@
+apiVersion: 1
+
+datasources:
+  - name: PayTanja Kafka
+    uid: paytanja-kafka
+    type: hamedkarbasi93-kafka-datasource
+    access: proxy
+    isDefault: true
+    editable: true
+    jsonData:
+      bootstrapServers: ${KAFKA_BOOTSTRAP_SERVERS}
+      securityProtocol: PLAINTEXT
+      saslMechanisms: ""
+      saslUsername: ""
+      logLevel: ""
+      healthcheckTimeout: 2000

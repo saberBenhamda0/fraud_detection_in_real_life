@@ -1,0 +1,167 @@
+{
+  "id": null,
+  "uid": "paytanja-fraud-alerts",
+  "title": "PayTanja Fraud Alerts",
+  "description": "Live fraud alerts read from the Kafka alerts topic.",
+  "tags": ["paytanja", "fraud", "kafka"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "alerts_topic",
+        "label": "Alerts topic",
+        "type": "custom",
+        "query": "alertes",
+        "current": {
+          "selected": true,
+          "text": "alertes",
+          "value": "alertes"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "alertes",
+            "value": "alertes"
+          }
+        ],
+        "hide": 0,
+        "skipUrlSync": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Alert Counts by Rule (most recent 100)",
+      "description": "Counts alerts grouped by rule from the same recent Kafka sample.",
+      "datasource": {
+        "type": "hamedkarbasi93-kafka-datasource",
+        "uid": "paytanja-kafka"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "topicName": "${alerts_topic}",
+          "partition": "all",
+          "autoOffsetReset": "lastN",
+          "lastN": 100,
+          "timestampMode": "message",
+          "messageFormat": "json",
+          "keyFormat": "string"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "groupBy",
+          "options": {
+            "fields": {
+              "rule": {
+                "aggregations": [],
+                "operation": "groupby"
+              },
+              "alert_id": {
+                "aggregations": ["count"],
+                "operation": "aggregate"
+              }
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Recent Fraud Alerts",
+      "description": "Streams the most recent 100 JSON alerts from the selected Kafka topic.",
+      "datasource": {
+        "type": "hamedkarbasi93-kafka-datasource",
+        "uid": "paytanja-kafka"
+      },
+      "gridPos": {
+        "h": 14,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "topicName": "${alerts_topic}",
+          "partition": "all",
+          "autoOffsetReset": "lastN",
+          "lastN": 100,
+          "timestampMode": "message",
+          "messageFormat": "json",
+          "keyFormat": "string"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "text",
+      "title": "About this dashboard",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "The rule counts summarize the most recent 100 JSON alerts read from Kafka. The live table below shows those alert events, including `rule`, `fraud_score`, `detected_at`, `transaction_id`, and `details`. If no events appear, check that the streaming job is running and verify the topic in Kafka UI at [localhost:8088](http://localhost:8088)."
+      }
+    }
+  ]
+}

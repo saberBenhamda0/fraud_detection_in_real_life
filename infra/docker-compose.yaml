@@ -93,6 +93,26 @@ services:
       KAFKA_CLUSTERS_0_NAME: paytanja
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
 
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:11.6.1}
+    container_name: grafana
+    networks: [paytanja]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    ports: ["3000:3000"]
+    environment:
+      GF_INSTALL_PLUGINS: hamedkarbasi93-kafka-datasource 1.10.0
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in infra/.env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka-1:9092,kafka-2:9092,kafka-3:9092}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    restart: unless-stopped
+
   kafka-init:
     image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
     container_name: kafka-init
@@ -273,3 +293,4 @@ volumes:
   ivy-cache:
   airflow-pg-data:
   airflow-logs:
+  grafana-data:
