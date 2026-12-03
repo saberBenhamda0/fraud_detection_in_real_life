@@ -29,6 +29,19 @@ COLUMNS = (
 )
 
 
+def clean_transactions(bronze_df):
+    """Project and clean Bronze rows for Silver."""
+    return bronze_df.select(*COLUMNS).where(
+        F.col("transaction_id").isNotNull()
+        & F.col("card_id").isNotNull()
+        & F.col("event_timestamp").isNotNull()
+        & F.col("amount").isNotNull()
+        & (F.col("amount") > 0)
+        & (F.col("latitude").isNull() | F.col("latitude").between(-90, 90))
+        & (F.col("longitude").isNull() | F.col("longitude").between(-180, 180))
+    ).dropDuplicates(["transaction_id"])
+
+
 def run(spark, settings: Settings, day) -> None:
     apply_iceberg_ddl(spark, settings)   # creates the tables if they don't exist
     ensure_silver(spark, settings)
@@ -37,18 +50,10 @@ def run(spark, settings: Settings, day) -> None:
     in_day = (F.col("event_timestamp") >= start_lit) & (F.col("event_timestamp") < end_lit)
     logger.info("Bronze -> Silver for %s (%s -> %s)", day, start.isoformat(), end.isoformat())
 
-    raw = spark.table(settings.bronze_transactions_table).select(*COLUMNS).where(in_day)
+    raw = spark.table(settings.bronze_transactions_table).where(in_day)
     raw_count = raw.count()
 
-    clean = raw.where(
-        F.col("transaction_id").isNotNull()
-        & F.col("card_id").isNotNull()
-        & F.col("event_timestamp").isNotNull()
-        & F.col("amount").isNotNull()
-        & (F.col("amount") > 0)
-        & (F.col("latitude").isNull() | F.col("latitude").between(-90, 90))
-        & (F.col("longitude").isNull() | F.col("longitude").between(-180, 180))
-    ).dropDuplicates(["transaction_id"]).cache()
+    clean = clean_transactions(raw).cache()
     clean_count = clean.count()
     logger.info("Kept %s of %s Bronze rows (%s rejected)", clean_count, raw_count, raw_count - clean_count)
 
