@@ -9,6 +9,7 @@ import signal
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 
 from confluent_kafka import KafkaError, KafkaException, Message, Producer
@@ -80,8 +81,11 @@ def _enqueue(
 
     transaction_id = transaction["transaction_id"]
     key = transaction["card_id"].encode("utf-8")
-    value = json.dumps(transaction).encode("utf-8")
     on_delivery = partial(deliveries.on_delivery, transaction_id)
+
+    # Serialize once so time spent waiting for queue space stays in the latency measurement.
+    sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    value = json.dumps({**transaction, "sent_at": sent_at}).encode("utf-8")
 
     for attempt in range(1, QUEUE_MAX_ATTEMPTS + 1):
         started_at = clock()

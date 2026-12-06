@@ -2,9 +2,11 @@
 
 from collections import deque
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from confluent_kafka import KafkaError, KafkaException, Producer
@@ -99,6 +101,14 @@ def clock():
 
 
 @pytest.fixture
+def utc_clock(monkeypatch, clock):
+    start = datetime(2026, 12, 6, 10, 0, 0, 125000, tzinfo=timezone.utc)
+    now = Mock(side_effect=lambda _timezone: start + timedelta(seconds=clock.monotonic()))
+    monkeypatch.setattr(app, "datetime", Mock(now=now))
+    return now
+
+
+@pytest.fixture
 def broker(clock):
     return BrokerDouble(clock)
 
@@ -167,7 +177,9 @@ def test_native_producer_rejects_acks_one_with_idempotence(configured_producer):
 
 
 @pytest.mark.parametrize("label", [False, True])
-def test_enqueue_preserves_utf8_json_and_waits_for_confirmation(settings, transaction, clock, label):
+def test_enqueue_preserves_utf8_json_and_waits_for_confirmation(
+    settings, transaction, clock, utc_clock, label
+):
     message = {**transaction, "fraude_injectee": label}
     producer = Mock(spec=Producer)
     deliveries = app._Deliveries()
@@ -179,8 +191,13 @@ def test_enqueue_preserves_utf8_json_and_waits_for_confirmation(settings, transa
     arguments = producer.produce.call_args.kwargs
     assert arguments["key"] == b"card-\xc3\xa9001"
     decoded = json.loads(arguments["value"].decode("utf-8"))
-    assert decoded == message
-    assert set(REQUIRED_FIELDS) == set(decoded)
+    sent_at = "2026-12-06T10:00:00.125000Z"
+    assert decoded == {**message, "sent_at": sent_at}
+    assert set(REQUIRED_FIELDS) | {"sent_at"} == set(decoded)
+    assert datetime.fromisoformat(decoded["sent_at"]) == datetime(
+        2026, 12, 6, 10, 0, 0, 125000, tzinfo=timezone.utc
+    )
+    utc_clock.assert_called_once_with(timezone.utc)
     assert decoded["transaction_id"] == "txn-001"
     assert decoded["fraude_injectee"] is label
     assert (deliveries.submitted, deliveries.confirmed, deliveries.failed) == (1, 0, 0)
@@ -188,6 +205,15 @@ def test_enqueue_preserves_utf8_json_and_waits_for_confirmation(settings, transa
     arguments["on_delivery"](None, None)
 
     assert (deliveries.submitted, deliveries.confirmed, deliveries.failed) == (1, 1, 0)
+
+
+def test_transaction_schema_accepts_legacy_required_fields_without_sent_at(transaction):
+    schema_path = Path(__file__).resolve().parents[1] / "schemas" / "transaction.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    assert set(schema["required"]) == set(REQUIRED_FIELDS) == transaction.keys()
+    assert schema["properties"]["sent_at"]["type"] == "string"
+    assert schema["properties"]["sent_at"]["format"] == "date-time"
 
 
 def test_missing_required_field_aborts_before_enqueue(run_producer, broker, caplog, transaction):
@@ -250,7 +276,7 @@ def test_pending_message_after_flush_fails_shutdown(run_producer, broker, caplog
 
 
 def test_temporary_queue_saturation_retries_same_message_and_preserves_cadence(
-    run_producer, broker, clock, caplog, transaction
+    run_producer, broker, clock, utc_clock, caplog, transaction
 ):
     broker.stop_after = 2
     broker.poll.side_effect = clock.advance
@@ -266,7 +292,14 @@ def test_temporary_queue_saturation_retries_same_message_and_preserves_cadence(
 
     first, second_attempt, third_attempt, next_message = broker.produce.call_args_list
     assert first == second_attempt == third_attempt
-    assert json.loads(next_message.kwargs["value"]) == second
+    first_value = first.kwargs["value"]
+    assert first_value is second_attempt.kwargs["value"] is third_attempt.kwargs["value"]
+    assert json.loads(first_value) == {**transaction, "sent_at": "2026-12-06T10:00:00.125000Z"}
+    assert json.loads(next_message.kwargs["value"]) == {
+        **second,
+        "sent_at": "2026-12-06T10:00:00.375000Z",
+    }
+    assert utc_clock.call_args_list == [call(timezone.utc), call(timezone.utc)]
     assert broker.poll.call_args_list == [call(0.1), call(0.1), call(0), call(0)]
     assert broker.acceptance_times == pytest.approx([0.20, 0.25])
     assert_shutdown_summary(broker, caplog, submitted=2, confirmed=2, failed=0, pending=0)

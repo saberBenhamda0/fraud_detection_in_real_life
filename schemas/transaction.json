@@ -26,6 +26,11 @@
     "latitude": {"type": "number"},
     "longitude": {"type": "number"},
     "event_timestamp": {"type": "string", "format": "date-time"},
+    "sent_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC time captured just before serialization for the first Kafka Producer submission."
+    },
     "fraude_injectee": {
       "type": "boolean",
       "description": "True when the generator planted a scenario. Detection must ignore it."
