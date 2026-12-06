@@ -21,14 +21,6 @@ x-flink: &flink
   volumes: [flink-checkpoints:/opt/flink/checkpoints]
   restart: "no"
 
-# L09 can attach a replay service to this network and reuse this input contract.
-x-replay-l09:
-  profiles: [replay]
-  networks: [benchmark]
-  environment: *campaign
-  depends_on:
-    kafka-init: {condition: service_completed_successfully}
-
 services:
   kafka:
     image: *kafka-image
@@ -265,6 +257,37 @@ services:
       - ./grafana/benchmark/prometheus.yaml:/etc/grafana/provisioning/datasources/benchmark.yaml:ro
       - ./grafana/benchmark/provider.yaml:/etc/grafana/provisioning/dashboards/benchmark.yaml:ro
       - ./grafana/benchmark/latency-comparison.json:/var/lib/grafana/benchmark-dashboards/latency-comparison.json:ro
+    restart: "no"
+
+  # Explicit one-off tools. Use run --no-deps after checking the L08 services.
+  replay:
+    profiles: [replay]
+    image: paytanja-latency-monitor:0.26.0
+    build:
+      context: ..
+      dockerfile: infra/benchmark/Dockerfile
+    networks: [benchmark]
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      latency-monitor: {condition: service_healthy}
+    user: "${BENCHMARK_REPLAY_UID:-10001}:${BENCHMARK_REPLAY_GID:-10001}"
+    entrypoint: ["python", "-m", "benchmark.replay"]
+    command: ["--campaign", "/campaign", "--database", "/var/lib/paytanja/${BENCHMARK_SQLITE_FILENAME:-latency.sqlite}"]
+    environment: *campaign
+    cpus: ${BENCHMARK_REPLAY_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_REPLAY_MEMORY:-512m}
+    volumes:
+      - sqlite-data:/var/lib/paytanja:ro
+      - ../benchmark/campaign.py:/opt/paytanja/benchmark/campaign.py:ro
+      - ../benchmark/replay.py:/opt/paytanja/benchmark/replay.py:ro
+      - ../benchmark/report.py:/opt/paytanja/benchmark/report.py:ro
+      - ../benchmark/watchlist.py:/opt/paytanja/benchmark/watchlist.py:ro
+      - type: bind
+        source: ${BENCHMARK_CAMPAIGN_DIR:?set the absolute campaign directory}/run
+        target: /campaign
+        bind:
+          create_host_path: false
+    stop_grace_period: 30s
     restart: "no"
 
 networks:

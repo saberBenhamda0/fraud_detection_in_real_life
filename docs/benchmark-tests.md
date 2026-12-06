@@ -1,8 +1,143 @@
 # PayTanja · Démarrage et validation du benchmark
 
-Procédure Bash pour Saber, depuis la racine du dépôt. L08 a préparé la configuration. La construction, le démarrage, les tests et les mesures sont à exécuter sur ta machine. Le rejeu de mesure et le protocole statistique sont prévus en L09.
+Procédure Bash pour Saber, depuis la racine du dépôt. L08 a préparé la configuration. La construction, le démarrage, les tests et les mesures sont à exécuter sur ta machine. La section L09 prépare le rejeu reproductible et les rapports expérimentaux.
 
-## Préparer une nouvelle campagne
+## Campagnes reproductibles L09
+
+Exécuter ces commandes sur la machine de Saber, depuis la racine du dépôt, avec le même interpréteur Python 3.12 pour préparer les répétitions. La commande de préparation crée le dataset, calcule sa vérité terrain, fige la watchlist et écrit leurs empreintes. Les valeurs nominales proposées sont **20 transactions/s, 60 s de warm-up, 300 s de mesure, 30 s de drainage et trois répétitions**. Les durées de publication sont mesurées. Le nombre à publier est calculé au départ en multipliant le débit demandé par la durée nominale de chaque phase.
+
+### Préparer les campagnes et vérifier les empreintes
+
+```bash
+campaign_root="$HOME/paytanja-campaigns"
+revision="$(git rev-parse HEAD)"
+run_id=nominal-01
+python -m benchmark.campaign prepare --root "$campaign_root" --run-id "$run_id" \
+  --mode simultaneous --repetition 1 --revision "$revision" \
+  --seed 42 --rate 20 --warmup-seconds 60 --measure-seconds 300 \
+  --risky-fraction 0.10 --drain-seconds 30 --readiness-seconds 90 \
+  --watchlist schemas/risky_merchants.json --observability
+campaign="$campaign_root/$run_id"
+python -m benchmark.campaign verify --campaign "$campaign/run"
+dc() { docker compose --env-file "$campaign/compose.env" -f infra/docker-compose.benchmark.yaml "$@"; }
+all_profiles() { dc --profile spark --profile flink --profile observability "$@"; }
+dc --profile spark --profile flink --profile observability --profile replay config --quiet
+```
+
+`run/transactions.jsonl` contient les transactions, leurs identifiants stables, des dates métier fixes et la phase. Les labels d'évaluation n'interviennent pas dans `run/ground-truth.jsonl`. `run/manifest.json` conserve les trois SHA-256, le protocole, la charge, la répétition, les versions, la révision Git, les paramètres Kafka/Spark/Flink, les plafonds alloués et l'état. Les observations sont nulles au départ. `compose.env` reste hors du dépôt et peut contenir le mot de passe Grafana. Pour ajuster les moteurs et les ressources, passer `--compose-overrides fichier.json` à la préparation avec les clés numériques ou de durée du modèle `.env.example`. Les champs d'identité, de dataset et de disponibilité sont générés par la campagne. Garder le même mode d'observabilité sur des répétitions comparables. Un dataset est limité à 50 000 transactions pour borner la mémoire utilisée par la validation et l'analyse.
+
+Pour un **smoke test** sur une nouvelle campagne, préparer une charge courte et conserver son rapport indépendamment du nominal.
+
+```bash
+python -m benchmark.campaign prepare --root "$campaign_root" --run-id smoke-01 \
+  --mode simultaneous --repetition 1 --revision "$revision" \
+  --seed 42 --rate 2 --warmup-seconds 5 --measure-seconds 15 \
+  --risky-fraction 0.25 --drain-seconds 10
+```
+
+Pour utiliser ce smoke test, définir `run_id=smoke-01` et `campaign="$campaign_root/$run_id"`, puis suivre le même démarrage. Les charges de 50 ou 100 transactions/s sont des configurations facultatives à préparer séparément, si la machine dispose des ressources nécessaires. Pour les fichiers locaux et permissions, préparer la campagne en Bash sous Linux ou WSL, avec l'UID/GID hôte qui possède le répertoire.
+
+### Démarrer et rejouer explicitement
+
+Construire et démarrer selon le mode retenu. En simultané, les deux moteurs consomment le même flux publié une seule fois.
+
+```bash
+all_profiles build latency-monitor spark-benchmark flink-jobmanager
+dc up -d --wait kafka
+dc up -d kafka-init
+dc wait kafka-init
+dc up -d --wait latency-monitor
+dc --profile flink up -d --no-build flink-taskmanager
+dc --profile flink run --rm flink-sql-submit
+dc --profile spark up -d --no-build spark-benchmark
+# Si la campagne a été préparée avec --observability
+dc --profile observability up -d prometheus grafana
+
+all_profiles ps -a
+dc logs --tail 80 latency-monitor
+dc --profile flink exec -T flink-jobmanager curl -fsS http://127.0.0.1:8081/jobs/overview
+dc --profile spark logs --tail 80 spark-benchmark
+```
+
+Appliquer les contrôles de disponibilité L08. Observer l'affectation du moniteur, l'activité de la requête Spark et le job Flink `RUNNING` si ces moteurs sont sélectionnés. La tâche ponctuelle ci-dessous exige une confirmation de cette étape. Elle vérifie l'identifiant du cluster et les leaders Kafka et les affectations inscrites dans SQLite, puis publie six sondes Risky Merchant avec partition explicite. Elle attend les alertes de sonde valides et persistées par chaque moteur sélectionné. Le warm-up puis la mesure commencent après cette vérification. Les transactions ordinaires utilisent la clé `card_id`, la phase et un `sent_at` UTC capturé avant la première soumission. Les sondes ont leurs propres identifiants. Le débit réel tient compte des attentes Kafka et la cadence ne rattrape pas un retard par une rafale.
+
+```bash
+dc --profile replay run --rm --no-deps -T replay \
+  --campaign /campaign --database /var/lib/paytanja/latency.sqlite --confirm-ready
+```
+
+Le rejeu attend les confirmations, effectue le drainage borné et conserve la position d'arrêt de chaque partition d'alerte. Le manifeste distingue `complete`, `missing_alerts`, `interrupted` et `invalid`. Les codes de sortie correspondants sont 0, 2, 130 et 1. Conserver les fichiers et générer le rapport même après un échec. Dès qu'un essai a commencé, `run/replay.started` interdit de relancer la publication dans ce run. En cas d'arrêt brutal, des soumissions peuvent avoir atteint Kafka sans confirmation enregistrée. Rétablir les services selon L08 pour drainer les messages connus, garder le journal original et utiliser un nouvel identifiant pour un nouveau rejeu.
+
+### Exporter et générer le rapport individuel
+
+Attendre la fin du rejeu et effectuer l'export L08. Le rapport lit SQLite en lecture seule et contrôle la correspondance du run et des topics. Garder le moniteur actif pendant le rejeu et le rapport afin que le WAL et le fichier de mémoire partagée soient accessibles. Les exports L08 servent aussi à l'inspection manuelle.
+
+```bash
+export_dir="$campaign/exports"
+mkdir -p -- "$export_dir"
+dc run --rm --no-deps latency-monitor export --database /var/lib/paytanja/latency.sqlite \
+  --csv /exports/measurements.csv --anomalies-csv /exports/anomalies.csv --counts-csv /exports/counts.csv
+dc cp latency-monitor:/exports/. "$export_dir/"
+dc --profile replay run --rm --no-deps -T --entrypoint python replay \
+  -m benchmark.report run --campaign /campaign --database /var/lib/paytanja/latency.sqlite --output /campaign/report
+```
+
+Pour un journal interrompu et non scellé, vérifier que le rejeu est arrêté puis ajouter `--allow-interrupted-journal` à la commande du rapport. Pour renseigner les observations réelles, déposer `observations.json` dans `$campaign/run` et ajouter `--observations /campaign/observations.json`. Les clés acceptées sont `hardware`, `observed_resources`, `clock_sync`, `monitor` et `kafka_lag`. Laisser les valeurs indisponibles à `null`. Utiliser un autre chemin `--output` pour un nouveau rapport, car un répertoire de résultats existant est conservé.
+
+Le rapport produit `report.json`, `summary.csv`, `latencies.csv`, `report.md` et `paired.csv` en simultané. Une alerte identifiée peut être reçue même si sa latence est inexploitable. Une alerte dont l'identité est rejetée par le moniteur reste une anomalie. Les transactions planifiées sans confirmation et les alertes inattendues sont distinguées. La couverture de détection est reçues attendues / attendues confirmées. Le rappel utilise ce même dénominateur. La précision est reçues attendues / (reçues attendues + inattendues). La couverture de latence exige aussi une mesure valide et la correspondance de `sent_at` avec le journal. Les latences des sondes, du warm-up et des alertes non confirmées ne participent pas aux statistiques.
+
+Les percentiles trient les latences brutes en microsecondes entières et sélectionnent le rang `ceil(p × n)` en numérotation à partir de 1. La méthode n'interpole pas. La moyenne divise la somme entière par le nombre de mesures, et le maximum est observé directement. Le taux de dépassement utilise le test strict `latence_us > 5_000_000` sur chaque mesure valide. Une latence manquante reste indisponible. Une couverture incomplète, des alertes inattendues ou une campagne invalide limitent la conclusion sur le seuil, même si les latences observées sont basses. En mode simultané, l'appariement donne l'écart Spark moins Flink pour les transactions attendues qui ont une mesure valide des deux côtés. Les statistiques individuelles restent disponibles.
+
+### Répéter, comparer et arrêter
+
+Préparer les répétitions suivantes à partir des octets de la campagne nominale. Pour chaque run, choisir successivement son `run_id`, recalculer `campaign="$campaign_root/$run_id"` dans le terminal et répéter le démarrage, le rejeu, le rapport et l'arrêt. À ports identiques, arrêter une campagne avant de démarrer la suivante.
+
+```bash
+for repetition in 2 3; do
+  python -m benchmark.campaign prepare --root "$campaign_root" --run-id "nominal-0$repetition" \
+    --mode simultaneous --repetition "$repetition" --revision "$revision" \
+    --reuse-from "$campaign_root/nominal-01/run" --drain-seconds 30 --observability
+done
+
+python -m benchmark.report compare --output "$campaign_root/comparison-nominal" \
+  "$campaign_root/nominal-01/run/report/report.json" "$campaign_root/nominal-02/run/report/report.json" \
+  "$campaign_root/nominal-03/run/report/report.json"
+```
+
+Pour les **modes séquentiels**, préparer trois campagnes Spark et trois campagnes Flink avec les mêmes octets d'entrée. Dans chaque campagne, démarrer le socle puis uniquement le moteur du mode correspondant. Pour arrêter, utiliser la procédure L08 avec un savepoint si une reprise Flink est prévue, puis `all_profiles stop`. En cas de reprise technique, réutiliser le même fichier Compose et les mêmes volumes, et terminer l'analyse sans republier le dataset. L'acquisition d'un nouveau résultat expérimental exige une nouvelle campagne.
+
+```bash
+for mode in spark flink; do
+  for repetition in 1 2 3; do
+    python -m benchmark.campaign prepare --root "$campaign_root" --run-id "$mode-0$repetition" \
+      --mode "$mode" --repetition "$repetition" --revision "$revision" \
+      --reuse-from "$campaign_root/nominal-01/run" --drain-seconds 30 --observability
+  done
+done
+python -m benchmark.report compare --output "$campaign_root/comparison-sequential" \
+  "$campaign_root"/spark-0[123]/run/report/report.json "$campaign_root"/flink-0[123]/run/report/report.json
+```
+
+La comparaison sépare les empreintes, charges, protocoles, versions, réglages, matériel déclaré et ressources incompatibles. Les répétitions incomplètes ou invalides restent visibles avec leur état et leur raison. Les agrégats utilisent les campagnes complètes et affichent séparément la moyenne des P95 de ces campagnes et le P95 des latences brutes regroupées. Les tests simultanés partagent le broker et les ressources de la machine. Pour interpréter les essais séquentiels, relever les quotas CPU et mémoire ainsi que le trigger Spark et la fréquence de checkpoint Flink.
+
+### Relevés complémentaires et tests préparés
+
+- **Lag Kafka**. Relever les offsets début/fin et le lag des groupes visibles au warm-up, en mesure et au drainage. Pour Spark, utiliser la progression de la requête si le groupe n'est pas visible.
+- **Moniteur**. Relever le débit des messages persistés depuis les variations de `paytanja_benchmark_messages_received_total`. Les durées unitaires SQLite et du commit Kafka ne sont pas instrumentées par L05. Consigner `null` si une mesure externe contrôlée n'est pas disponible.
+- **Scrapes et ressources**. Noter `scrape_duration_seconds{job="paytanja-latency-monitor"}`, le mode d'observabilité, les quotas ainsi que les CPU et mémoires constatés via `docker stats` pendant chaque phase. Consigner le modèle CPU, la RAM, le stockage, l'OS et l'environnement Docker.
+- **Horloges**. Vérifier l'heure UTC de l'hôte et des conteneurs avant et après l'expérience, puis consigner l'état NTP et l'écart mesurable. Le calcul utilise l'heure d'envoi du processus de rejeu et l'heure de réception du moniteur.
+
+```bash
+dc exec -T latency-monitor python -c 'from datetime import datetime, UTC; print(datetime.now(UTC).isoformat())'
+date -u '+%Y-%m-%dT%H:%M:%S.%NZ'
+docker stats --no-stream $(all_profiles ps -q)
+python -m pytest tests/test_benchmark_replay.py tests/test_benchmark_report.py --junitxml=l09-junit.xml
+all_profiles stop
+```
+
+Les commandes de benchmark et les tests ci-dessus sont destinés à Saber. Les valeurs proposées décrivent le protocole et aucune expérience locale n'a été exécutée.
+
+## Préparer manuellement une campagne L08 ou L07
 
 Utiliser Docker Compose v2 ou ultérieur avec les commandes configurées ci-dessous. Chaque campagne utilise un nouveau nom de projet et un nouveau répertoire local. Pour des campagnes concurrentes, attribuer des ports hôte différents. Stocker les fichiers de campagne hors du dépôt, sur le disque local de la machine.
 
