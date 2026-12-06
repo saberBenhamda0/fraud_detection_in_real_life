@@ -6,7 +6,7 @@ COPY benchmark/requirements.txt benchmark/requirements.txt
 RUN pip install --no-cache-dir --only-binary=:all: -r benchmark/requirements.txt \
     && install -d -o 10001 -g 10001 /var/lib/paytanja /exports
 
-COPY benchmark/__init__.py benchmark/monitor.py benchmark/monitor_store.py benchmark/
+COPY benchmark/__init__.py benchmark/monitor.py benchmark/monitor_store.py benchmark/metrics.py benchmark/
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

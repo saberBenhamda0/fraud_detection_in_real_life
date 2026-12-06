@@ -93,12 +93,14 @@ class PartitionBounds:
     committed: int | None
 
 
-def open_database(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+def open_database(
+    path: Path, *, read_only: bool = False, timeout: float = 5.0
+) -> sqlite3.Connection:
     if read_only:
-        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(path)
+        connection = sqlite3.connect(path, timeout=timeout)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -280,6 +282,46 @@ def iter_measurements(db: sqlite3.Connection, *, phase: str | None = None) -> sq
            ORDER BY engine, rule, transaction_id""",
         (phase, phase),
     )
+
+
+def read_operational_metrics(db: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Count all phases, leaving messages without a trusted rule unattributed."""
+    return db.execute(
+        """WITH counts AS (
+               SELECT CASE WHEN scope = 'other' THEN 'other'
+                           WHEN scope = 'current' AND rule = ? THEN 'current'
+                           ELSE 'unattributed' END AS metric_scope,
+                      CASE WHEN scope = 'current' AND rule = ? THEN engine END AS metric_engine,
+                      COUNT(*) AS messages_received, SUM(invalid) AS invalid_messages,
+                      SUM(duplicate) AS duplicates, SUM(replay_count) AS kafka_replays
+               FROM kafka_messages GROUP BY metric_scope, metric_engine
+           ), alerts AS (
+               SELECT engine, COUNT(*) AS logical_alerts FROM logical_alerts WHERE rule = ? GROUP BY engine
+           )
+           SELECT counts.*, COALESCE(logical_alerts, 0) AS logical_alerts
+           FROM counts LEFT JOIN alerts ON counts.metric_engine = alerts.engine""",
+        (RULE, RULE, RULE),
+    ).fetchall()
+
+
+def read_latency_histogram(db: sqlite3.Connection, bucket_limits_us: tuple[int, ...]) -> list[sqlite3.Row]:
+    """Aggregate only persisted first measurements from the measure phase."""
+    buckets = ", ".join(
+        f"COUNT(CASE WHEN latency_us <= ? THEN 1 END) AS bucket_{index}"
+        for index in range(len(bucket_limits_us))
+    )
+    return db.execute(
+        f"""SELECT engine, COUNT(*) AS sample_count,
+                   SUM(latency_us / 1000000) AS whole_seconds,
+                   SUM(latency_us % 1000000) AS fractional_us,
+                   MAX(latency_us) AS maximum_us,
+                   COUNT(CASE WHEN latency_us > ? THEN 1 END) AS over_five_seconds,
+                   {buckets}
+            FROM kafka_messages
+            WHERE scope = 'current' AND rule = ? AND phase = 'measure' AND latency_us IS NOT NULL
+            GROUP BY engine""",
+        (DEADLINE_US, *bucket_limits_us, RULE),
+    ).fetchall()
 
 
 def _measurement_csv(db: sqlite3.Connection):

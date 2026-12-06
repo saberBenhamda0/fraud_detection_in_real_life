@@ -21,6 +21,7 @@ from threading import Event
 
 from confluent_kafka import Consumer, KafkaException, OFFSET_INVALID, TopicPartition
 
+from benchmark.metrics import serve_metrics
 from benchmark.monitor_store import (
     RULE, Observation, PartitionBounds, assign_offsets, export_csv, initialize, open_database, persist,
 )
@@ -221,6 +222,8 @@ def main() -> int:
     monitor.add_argument("--run-id", required=True)
     monitor.add_argument("--starting-offsets", choices=("latest", "earliest"), default="latest")
     monitor.add_argument("--database", type=Path, required=True)
+    monitor.add_argument("--metrics-host", default="0.0.0.0")
+    monitor.add_argument("--metrics-port", type=int, default=8000)
     monitor.add_argument("--poll-timeout", type=_timeout, default=0.5)
     monitor.add_argument("--kafka-timeout", type=_timeout, default=10.0, help="Kafka request timeout in seconds")
 
@@ -237,6 +240,8 @@ def main() -> int:
             export_csv(args.database, args.csv, args.anomalies_csv, args.counts_csv)
             return 0
 
+        if not 1 <= args.metrics_port <= 65535:
+            monitor.error("--metrics-port must be between 1 and 65535")
         if RUN_ID.fullmatch(args.run_id) is None:
             monitor.error("--run-id must match the benchmark run_id format")
         if not args.bootstrap_servers or not args.bootstrap_servers.strip():
@@ -277,7 +282,8 @@ def main() -> int:
             })
             try:
                 logger.info("Starting latency monitor run=%s group=%s", args.run_id, group_id)
-                consume(db, consumer, args, stop, topics)
+                with serve_metrics(args.database, args.run_id, args.metrics_host, args.metrics_port):
+                    consume(db, consumer, args, stop, topics)
             finally:
                 consumer.close()
         logger.info("Latency monitor stopped")
