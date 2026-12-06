@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paytanja.local/schemas/benchmark_alert.json",
+  "title": "Benchmark Alert",
+  "description": "Benchmark Kafka alert keyed by transaction_id. The monitor validates sent_at and calculates latency.",
+  "type": "object",
+  "required": ["transaction_id", "run_id", "phase", "sent_at", "engine", "rule", "fraud_score"],
+  "properties": {
+    "transaction_id": {"type": "string", "minLength": 1},
+    "run_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"},
+    "phase": {
+      "enum": ["warmup", "measure", null],
+      "description": "Null when the input phase is missing or invalid."
+    },
+    "sent_at": {
+      "type": ["string", "null"],
+      "description": "Original timestamp text, including malformed strings. Null when absent, null, or not a JSON string."
+    },
+    "engine": {"enum": ["spark", "flink"]},
+    "rule": {"const": "risky_merchant"},
+    "fraud_score": {"type": "number", "const": 0.7}
+  },
+  "additionalProperties": false
+}
