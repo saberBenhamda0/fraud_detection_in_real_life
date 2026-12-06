@@ -1,0 +1,10 @@
+apiVersion: 1
+
+providers:
+  - name: PayTanja Benchmark
+    orgId: 1
+    folder: PayTanja Benchmark
+    type: file
+    editable: false
+    options:
+      path: /var/lib/grafana/benchmark-dashboards

@@ -1,0 +1,281 @@
+name: paytanja-benchmark
+
+x-kafka-image: &kafka-image apache/kafka:3.9.0@sha256:fbc7d7c428e3755cf36518d4976596002477e4c052d1f80b5b9eafd06d0fff2f
+x-campaign: &campaign
+  BENCHMARK_RUN_ID: ${BENCHMARK_RUN_ID:?set BENCHMARK_RUN_ID in the campaign env file}
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  KAFKA_TRANSACTIONS_TOPIC: ${BENCHMARK_TRANSACTIONS_TOPIC:-transactions}
+x-watchlist: &watchlist
+  type: bind
+  source: ${BENCHMARK_WATCHLIST_PATH:-${BENCHMARK_CAMPAIGN_DIR:?set the absolute campaign directory}/risky_merchants.json}
+  target: /campaign/risky_merchants.json
+  read_only: true
+  bind:
+    create_host_path: false
+x-flink: &flink
+  image: paytanja-flink-benchmark:2.3.1-kafka-5.1.0
+  build:
+    context: ..
+    dockerfile: infra/flink/Dockerfile
+  networks: [benchmark]
+  volumes: [flink-checkpoints:/opt/flink/checkpoints]
+  restart: "no"
+
+# L09 can attach a replay service to this network and reuse this input contract.
+x-replay-l09:
+  profiles: [replay]
+  networks: [benchmark]
+  environment: *campaign
+  depends_on:
+    kafka-init: {condition: service_completed_successfully}
+
+services:
+  kafka:
+    image: *kafka-image
+    networks: [benchmark]
+    cpus: ${BENCHMARK_KAFKA_CPUS:-1.5}
+    mem_limit: ${BENCHMARK_KAFKA_MEMORY:-1536m}
+    ports:
+      - "127.0.0.1:${BENCHMARK_KAFKA_PORT:-29092}:29092"
+    environment:
+      CLUSTER_ID: ${BENCHMARK_KAFKA_CLUSTER_ID:?generate a KRaft cluster ID for this campaign}
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:${BENCHMARK_KAFKA_PORT:-29092}
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_NUM_PARTITIONS: "6"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_MIN_INSYNC_REPLICAS: "1"
+      KAFKA_LOG_CLEANUP_POLICY: delete
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx768m"
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xms64m -Xmx192m' /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null"]
+      start_period: 20s
+      interval: 15s
+      timeout: 12s
+      retries: 8
+    restart: "no"
+
+  kafka-init:
+    image: *kafka-image
+    networks: [benchmark]
+    cpus: ${BENCHMARK_KAFKA_INIT_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_KAFKA_INIT_MEMORY:-384m}
+    depends_on:
+      kafka: {condition: service_healthy}
+    entrypoint: ["/bin/bash", "/init-topics.sh", "--benchmark"]
+    environment:
+      <<: *campaign
+      KAFKA_SPARK_BENCHMARK_ALERTS_TOPIC: ${BENCHMARK_SPARK_ALERTS_TOPIC:-alerts-spark-benchmark}
+      KAFKA_FLINK_BENCHMARK_ALERTS_TOPIC: ${BENCHMARK_FLINK_ALERTS_TOPIC:-alerts-flink-benchmark}
+      KAFKA_HEAP_OPTS: "-Xms64m -Xmx192m"
+    volumes: ["./kafka/create-topics.sh:/init-topics.sh:ro"]
+    restart: "no"
+
+  latency-monitor:
+    image: paytanja-latency-monitor:0.26.0
+    build:
+      context: ..
+      dockerfile: infra/benchmark/Dockerfile
+    networks: [benchmark]
+    cpus: ${BENCHMARK_MONITOR_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_MONITOR_MEMORY:-256m}
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    command:
+      - consume
+      - --bootstrap-servers
+      - kafka:9092
+      - --run-id
+      - ${BENCHMARK_RUN_ID:?set BENCHMARK_RUN_ID in the campaign env file}
+      - --spark-topic
+      - ${BENCHMARK_SPARK_ALERTS_TOPIC:-alerts-spark-benchmark}
+      - --flink-topic
+      - ${BENCHMARK_FLINK_ALERTS_TOPIC:-alerts-flink-benchmark}
+      - --group-prefix
+      - ${BENCHMARK_MONITOR_GROUP_PREFIX:-paytanja-latency-monitor}
+      - --starting-offsets
+      - ${BENCHMARK_MONITOR_STARTING_OFFSETS:-latest}
+      - --database
+      - /var/lib/paytanja/${BENCHMARK_SQLITE_FILENAME:-latency.sqlite}
+      - --metrics-host
+      - 0.0.0.0
+      - --metrics-port
+      - "8000"
+    volumes:
+      - sqlite-data:/var/lib/paytanja
+      - exports:/exports
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; assert any(float(line.split()[1]) == 1 for line in urlopen('http://127.0.0.1:8000/metrics', timeout=4) if line.startswith(b'paytanja_benchmark_collector_up '))"
+      interval: 15s
+      timeout: 6s
+      retries: 5
+    stop_grace_period: 30s
+    restart: "no"
+
+  spark-benchmark:
+    profiles: [spark]
+    image: paytanja-spark-benchmark:4.1.2
+    build:
+      context: ..
+      dockerfile: infra/benchmark/Dockerfile.spark
+    networks: [benchmark]
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      latency-monitor: {condition: service_healthy}
+    cpus: ${BENCHMARK_SPARK_CPUS:-2.0}
+    mem_limit: ${BENCHMARK_SPARK_MEMORY:-2560m}
+    environment:
+      BENCHMARK_SPARK_THREADS: ${BENCHMARK_SPARK_THREADS:-2}
+      BENCHMARK_SPARK_DRIVER_MEMORY: ${BENCHMARK_SPARK_DRIVER_MEMORY:-1536m}
+    command:
+      - --bootstrap-servers
+      - kafka:9092
+      - --transactions-topic
+      - ${BENCHMARK_TRANSACTIONS_TOPIC:-transactions}
+      - --alerts-topic
+      - ${BENCHMARK_SPARK_ALERTS_TOPIC:-alerts-spark-benchmark}
+      - --group-prefix
+      - ${BENCHMARK_SPARK_GROUP_PREFIX:-paytanja-spark-benchmark}
+      - --checkpoint-dir
+      - /checkpoints
+      - --run-id
+      - ${BENCHMARK_RUN_ID:?set BENCHMARK_RUN_ID in the campaign env file}
+      - --watchlist
+      - /campaign/risky_merchants.json
+      - --watchlist-sha256
+      - ${BENCHMARK_WATCHLIST_SHA256:?set the SHA-256 of the frozen campaign watchlist}
+      - --trigger
+      - ${BENCHMARK_SPARK_TRIGGER:-3 seconds}
+      - --starting-offsets
+      - ${BENCHMARK_STARTING_OFFSETS:-latest}
+    volumes:
+      - spark-checkpoints:/checkpoints
+      - *watchlist
+    stop_grace_period: 30s
+    restart: "no"
+
+  flink-jobmanager:
+    <<: *flink
+    profiles: [flink, flink-submit]
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      latency-monitor: {condition: service_healthy}
+    command: [jobmanager]
+    cpus: ${BENCHMARK_FLINK_JM_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_FLINK_JM_MEMORY:-1152m}
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        rest.address: flink-jobmanager
+        rest.bind-address: 0.0.0.0
+        jobmanager.memory.process.size: ${BENCHMARK_FLINK_JM_PROCESS_MEMORY:-896m}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:8081/overview"]
+      start_period: 15s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  flink-taskmanager:
+    <<: *flink
+    profiles: [flink, flink-submit]
+    depends_on:
+      flink-jobmanager: {condition: service_healthy}
+    command: [taskmanager]
+    cpus: ${BENCHMARK_FLINK_TM_CPUS:-2.0}
+    mem_limit: ${BENCHMARK_FLINK_TM_MEMORY:-1664m}
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: ${BENCHMARK_FLINK_SLOTS:-2}
+        taskmanager.memory.process.size: ${BENCHMARK_FLINK_TM_PROCESS_MEMORY:-1408m}
+
+  flink-sql-submit:
+    <<: *flink
+    profiles: [flink-submit]
+    depends_on:
+      flink-jobmanager: {condition: service_healthy}
+      flink-taskmanager: {condition: service_started}
+    command: ["python3", "/opt/paytanja/submit_flink.py"]
+    cpus: ${BENCHMARK_FLINK_SQL_CPUS:-1.0}
+    mem_limit: ${BENCHMARK_FLINK_SQL_MEMORY:-1152m}
+    environment:
+      <<: *campaign
+      BENCHMARK_FLINK_ALERTS_TOPIC: ${BENCHMARK_FLINK_ALERTS_TOPIC:-alerts-flink-benchmark}
+      BENCHMARK_FLINK_GROUP_PREFIX: ${BENCHMARK_FLINK_GROUP_PREFIX:-paytanja-flink-benchmark}
+      BENCHMARK_WATCHLIST_SHA256: ${BENCHMARK_WATCHLIST_SHA256:?set the SHA-256 of the frozen campaign watchlist}
+      BENCHMARK_STARTING_OFFSETS: ${BENCHMARK_STARTING_OFFSETS:-latest}
+      BENCHMARK_FLINK_PARALLELISM: ${BENCHMARK_FLINK_PARALLELISM:-2}
+      BENCHMARK_FLINK_CHECKPOINT_MS: ${BENCHMARK_FLINK_CHECKPOINT_MS:-10000}
+      BENCHMARK_FLINK_RESTORE_FROM: ${BENCHMARK_FLINK_RESTORE_FROM:-}
+      JAVA_TOOL_OPTIONS: "-Xms128m -Xmx${BENCHMARK_FLINK_SQL_HEAP:-512m}"
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+      - ./benchmark/submit_flink.py:/opt/paytanja/submit_flink.py:ro
+      - *watchlist
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.13.6-distroless@sha256:87693aa00ec4c4460b9ee0d24ae687a456c6c05a3969a6ef094e5252789fd1e7
+    networks: [benchmark]
+    depends_on:
+      latency-monitor: {condition: service_healthy}
+    cpus: ${BENCHMARK_PROMETHEUS_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_PROMETHEUS_MEMORY:-384m}
+    ports:
+      - "127.0.0.1:${BENCHMARK_PROMETHEUS_PORT:-19090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    restart: "no"
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:11.6.1@sha256:52c3e20686b860c6dc1f623811565773cf51eefa378817a4896dfc863c3c82c8
+    networks: [benchmark]
+    depends_on:
+      prometheus: {condition: service_started}
+    cpus: ${BENCHMARK_GRAFANA_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_GRAFANA_MEMORY:-384m}
+    ports:
+      - "127.0.0.1:${BENCHMARK_GRAFANA_PORT:-13000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${BENCHMARK_GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${BENCHMARK_GRAFANA_ADMIN_PASSWORD:?generate a local Grafana password in the campaign env file}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/benchmark/prometheus.yaml:/etc/grafana/provisioning/datasources/benchmark.yaml:ro
+      - ./grafana/benchmark/provider.yaml:/etc/grafana/provisioning/dashboards/benchmark.yaml:ro
+      - ./grafana/benchmark/latency-comparison.json:/var/lib/grafana/benchmark-dashboards/latency-comparison.json:ro
+    restart: "no"
+
+networks:
+  benchmark:
+    driver: bridge
+
+volumes:
+  kafka-data:
+  spark-checkpoints:
+  flink-checkpoints:
+  sqlite-data:
+  exports:
+  prometheus-data:
+  grafana-data:

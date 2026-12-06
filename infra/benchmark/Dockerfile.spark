@@ -1,0 +1,29 @@
+FROM apache/spark:4.1.2-scala2.13-java17-python3-ubuntu@sha256:7f44fcdd38baa7bb6fdf97f84bc12d282655d8258001a9f60287a70fb9e5033e
+
+USER root
+RUN install -d -o spark -g "$(id -gn spark)" /checkpoints /opt/paytanja/kafka-jars
+COPY config/ /opt/paytanja/config/
+COPY streaming/ /opt/paytanja/streaming/
+COPY benchmark/__init__.py benchmark/watchlist.py /opt/paytanja/benchmark/
+COPY infra/benchmark/submit-spark.sh /opt/paytanja/submit-spark.sh
+ENV PYTHONPATH=/opt/paytanja \
+    PYSPARK_PYTHON=python3 \
+    PYTHONDONTWRITEBYTECODE=1
+
+USER spark
+# Spark's Ivy resolver fetches the Kafka package and its runtime dependencies
+# during the image build. The Python entry point exits without a SparkSession.
+RUN set -eu; \
+    work="$(mktemp -d)"; \
+    printf '# Resolve the Kafka connector during the image build.\n' > "$work/resolve.py"; \
+    /opt/spark/bin/spark-submit --master 'local[1]' \
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.2 \
+      --repositories https://repo.maven.apache.org/maven2 \
+      --conf "spark.jars.ivy=$work/ivy" \
+      "$work/resolve.py"; \
+    test -s "$work"/ivy/jars/*spark-sql-kafka-0-10_2.13-4.1.2.jar; \
+    cp "$work"/ivy/jars/*.jar /opt/paytanja/kafka-jars/; \
+    rm -rf "$work"
+
+WORKDIR /opt/paytanja
+ENTRYPOINT ["/bin/bash", "/opt/paytanja/submit-spark.sh"]
