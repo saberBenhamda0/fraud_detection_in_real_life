@@ -16,6 +16,16 @@ from benchmark.campaign import (
 from benchmark.monitor_store import DEADLINE_US, RULE
 
 
+EXPERIMENTAL_COLUMNS = (
+    "technical_status", "expected", "received_expected", "expected_with_valid_latency", "coverage_percent",
+    "latency_coverage_percent", "experimental_eligible", "comparison_eligible", "exclusion_reasons",
+    "comparison_exclusion_reasons", "threshold_conclusive", "threshold_status",
+)
+LATENCY_COLUMNS = (
+    "count", "min_us", "p50_us", "p95_us", "mean_us", "max_us", "over_5s", "at_most_5s", "over_5s_percent",
+)
+
+
 def percentage(numerator, denominator):
     return 100 * numerator / denominator if denominator else None
 
@@ -115,6 +125,65 @@ def read_monitor(database, manifest):
     return rows, anomalies
 
 
+def classify_engine(engine, manifest, result):
+    """Derive scientific eligibility from counts and identities in the individual report."""
+    technical_status = manifest["status"]
+    expected = result["expected"]
+    received = result["received_expected"]
+    without_latency = result["expected_without_valid_latency"]
+    valid_expected = expected - len(without_latency)
+    if not 0 <= valid_expected <= received <= expected or valid_expected > result["latency"]["count"]:
+        raise ValueError(f"inconsistent detection or latency counts for {engine}")
+    checks = (
+        (technical_status != "complete", "technical_status_not_complete"),
+        (engine not in manifest["engines"], "engine_not_selected"),
+        (expected == 0, "no_expected_alerts"),
+        (received != expected, "missing_expected_alerts"),
+        (valid_expected != expected, "missing_valid_latency"),
+        (result["latency"]["count"] == 0, "no_valid_measurements"),
+        (bool(result["unexpected"]), "unexpected_alerts"),
+        (bool(result["alerts_for_unconfirmed_transactions"]), "unconfirmed_input_alerts"),
+        (bool(set(result.get("sent_at_mismatch_alerts", ())) & set(without_latency)), "sent_at_mismatch"),
+    )
+    reasons = [reason for fails, reason in checks if fails]
+    if technical_status in {"invalid", "interrupted"}:
+        threshold = "invalid_campaign"
+    elif result["latency"]["count"] == 0:
+        threshold = "no_data"
+    elif reasons:
+        threshold = "insufficient_coverage_or_quality"
+    elif result["latency"]["over_5s"]:
+        threshold = "exceedances"
+    else:
+        threshold = "all_valid_samples_at_most_5s"
+    return {
+        "technical_status": technical_status, "expected_with_valid_latency": valid_expected,
+        "experimental_eligible": not reasons, "exclusion_reasons": reasons,
+        "threshold_conclusive": not reasons, "threshold_status": threshold,
+    }
+
+
+def classify_comparison(mode, engines):
+    """A simultaneous repetition must supply eligible samples from both engines."""
+    incomplete_pairing = False
+    if mode == "simultaneous":
+        if set(engines) != {"spark", "flink"}:
+            raise ValueError("simultaneous comparison requires Spark and Flink reports")
+        spark, flink = (engines[name] for name in ("spark", "flink"))
+        incomplete_pairing = (
+            spark["samples_us"].keys() != flink["samples_us"].keys()
+            or spark["expected"] != flink["expected"]
+        )
+    for name, result in engines.items():
+        reasons = list(result["exclusion_reasons"])
+        if mode == "simultaneous":
+            reasons.extend(f"other_engine_ineligible:{other}"
+                           for other, item in engines.items() if other != name and not item["experimental_eligible"])
+            if incomplete_pairing:
+                reasons.append("incomplete_pairing")
+        result.update(comparison_eligible=not reasons, comparison_exclusion_reasons=reasons)
+
+
 def assess_engine(engine, manifest, truth, confirmed, messages):
     expected = {txid for txid, row in truth.items()
                 if row["phase"] == "measure" and row["expected"] and txid in confirmed}
@@ -122,6 +191,7 @@ def assess_engine(engine, manifest, truth, confirmed, messages):
     unexpected = set()
     unconfirmed = set()
     invalid_ids = set()
+    sent_at_mismatches = set()
     invalid_metadata = duplicates = replays = unattributed = 0
     samples = {}
     for row in messages:
@@ -144,6 +214,8 @@ def assess_engine(engine, manifest, truth, confirmed, messages):
         replays += row["replay_count"]
         metadata_valid = (not row["invalid"] and row["phase"] == "measure"
                           and (delivery is None or row["sent_at"] == delivery["sent_at"]))
+        if delivery is not None and row["sent_at"] is not None and row["sent_at"] != delivery["sent_at"]:
+            sent_at_mismatches.add(txid)
         if not metadata_valid:
             invalid_metadata += 1
             invalid_ids.add(txid)
@@ -161,18 +233,7 @@ def assess_engine(engine, manifest, truth, confirmed, messages):
 
     missing = expected - seen
     without_latency = expected - samples.keys()
-    latency = latency_statistics(list(samples.values()))
-    if manifest["status"] in {"invalid", "interrupted"}:
-        threshold = "invalid_campaign"
-    elif not samples:
-        threshold = "no_data"
-    elif manifest["status"] != "complete" or without_latency or unexpected or unconfirmed:
-        threshold = "insufficient_coverage_or_quality"
-    elif latency["over_5s"]:
-        threshold = "exceedances"
-    else:
-        threshold = "all_valid_samples_at_most_5s"
-    return {
+    result = {
         "engine": engine, "expected": len(expected), "received_expected": len(seen),
         "missing": sorted(missing), "expected_without_valid_latency": sorted(without_latency),
         "unexpected": sorted(unexpected), "alerts_for_unconfirmed_transactions": sorted(unconfirmed),
@@ -183,8 +244,10 @@ def assess_engine(engine, manifest, truth, confirmed, messages):
         "recall_percent": percentage(len(seen), len(expected)),
         "precision_percent": percentage(len(seen), len(seen) + len(unexpected)),
         "latency_coverage_percent": percentage(len(expected & samples.keys()), len(expected)),
-        "threshold_status": threshold, "latency": latency, "samples_us": samples,
+        "sent_at_mismatch_alerts": sorted(sent_at_mismatches),
+        "latency": latency_statistics(list(samples.values())), "samples_us": samples,
     }
+    return {**result, **classify_engine(engine, manifest, result)}
 
 
 def paired_spark_flink(truth, engine_reports):
@@ -194,8 +257,15 @@ def paired_spark_flink(truth, engine_reports):
     pairs = [{"transaction_id": txid, "spark_us": spark[txid], "flink_us": flink[txid],
               "spark_minus_flink_us": spark[txid] - flink[txid]} for txid in ids]
     differences = [pair["spark_minus_flink_us"] for pair in pairs]
+    expected = engine_reports["spark"]["expected"]
     return {
-        "count": len(pairs), "spark": distribution([p["spark_us"] for p in pairs]),
+        "count": len(pairs), "expected": expected, "unpaired": expected - len(pairs),
+        "paired_coverage_percent": percentage(len(pairs), expected),
+        "comparison_eligible": all(row["comparison_eligible"] for row in engine_reports.values()),
+        "comparison_exclusion_reasons": sorted({
+            reason for row in engine_reports.values() for reason in row["comparison_exclusion_reasons"]
+        }),
+        "spark": distribution([p["spark_us"] for p in pairs]),
         "flink": distribution([p["flink_us"] for p in pairs]), "spark_minus_flink": distribution(differences),
         "spark_faster_percent": percentage(sum(delta < 0 for delta in differences), len(pairs)),
         "flink_faster_percent": percentage(sum(delta > 0 for delta in differences), len(pairs)),
@@ -205,6 +275,7 @@ def paired_spark_flink(truth, engine_reports):
 
 def assemble(manifest, truth, confirmed, messages, anomalies):
     engines = {engine: assess_engine(engine, manifest, truth, confirmed, messages) for engine in manifest["engines"]}
+    classify_comparison(manifest["mode"], engines)
     events = {(row["topic"], row["partition_id"], row["offset_id"]): row for row in messages}
     anomaly_counts = Counter()
     for entry in anomalies:
@@ -261,22 +332,30 @@ def mean_available(values):
 
 
 def aggregate_engine(name, group, repetitions):
-    included = [report for report in group if report["manifest"]["status"] == "complete" and name in report["engines"]]
-    complete = [report["engines"][name] for report in included]
-    samples = [value for engine in complete for value in engine["samples_us"].values()]
-    p95s = [engine["latency"]["p95_us"] for engine in complete]
-    runs_with_latency = sum(value is not None for value in p95s)
+    rows = [row for row in repetitions if row["engine"] == name]
+    included = [row for row in rows if row["comparison_eligible"]]
+    engines = {report["manifest"]["run_id"]: report["engines"][name]
+               for report in group if name in report["engines"]}
+    samples = [value for row in included for value in engines[row["run_id"]]["samples_us"].values()]
+    eligible_count = len(included)
     return {
-        "complete_runs": len(complete), "runs_with_latency": runs_with_latency,
-        "minimum_repetitions_met": runs_with_latency >= 3,
-        "mean_of_run_p95_us": mean_available(p95s),
-        "mean_of_run_coverage_percent": mean_available(engine["coverage_percent"] for engine in complete),
-        "mean_of_run_confirmed_tps": mean_available(
-            report["manifest"]["publication"].get("measure", {}).get("confirmed_tps") for report in included),
+        "total_runs": len(rows),
+        "complete_runs": sum(row["technical_status"] == "complete" for row in rows),
+        "individually_eligible_runs": sum(row["experimental_eligible"] for row in rows),
+        "eligible_runs": eligible_count, "excluded_run_count": len(rows) - eligible_count,
+        "included_run_ids": [row["run_id"] for row in included],
+        "runs_with_latency": eligible_count, "minimum_repetitions_met": eligible_count >= 3,
+        "mean_of_run_p50_us": mean_available(row["latency"]["p50_us"] for row in included),
+        "mean_of_run_p95_us": mean_available(row["latency"]["p95_us"] for row in included),
+        "mean_of_run_latency_us": mean_available(row["latency"]["mean_us"] for row in included),
+        "mean_of_run_over_5s_percent": mean_available(row["latency"]["over_5s_percent"] for row in included),
+        "mean_of_run_coverage_percent": mean_available(row["coverage_percent"] for row in included),
+        "mean_of_run_confirmed_tps": mean_available(row["confirmed_tps"] for row in included),
         "pooled_raw_latency": latency_statistics(samples),
         "excluded_runs": [
-            {"run_id": row["run_id"], "status": row["status"], "reason": row["end_reason"]}
-            for row in repetitions if row["engine"] == name and row["status"] != "complete"
+            {"run_id": row["run_id"], "status": row["status"], "reason": row["end_reason"],
+             "exclusion_reasons": row["comparison_exclusion_reasons"]}
+            for row in rows if not row["comparison_eligible"]
         ],
     }
 
@@ -293,8 +372,10 @@ def compare_reports(reports):
                 or any(engine["latency"] != latency_statistics(list(engine["samples_us"].values()))
                        for engine in report["engines"].values())):
             raise ValueError(f"incompatible statistical report for {run_id}")
+        engines = {name: {**data, **classify_engine(name, manifest, data)} for name, data in report["engines"].items()}
+        classify_comparison(manifest["mode"], engines)
         seen.add(run_id)
-        groups.setdefault(canonical(comparison_key(manifest)), []).append(report)
+        groups.setdefault(canonical(comparison_key(manifest)), []).append({**report, "engines": engines})
 
     comparison = []
     for key, group in sorted(groups.items()):
@@ -311,8 +392,7 @@ def compare_reports(reports):
                     "run_id": manifest["run_id"], "mode": manifest["mode"], "repetition": manifest["repetition"],
                     "status": manifest["status"], "end_reason": manifest["end_reason"], "engine": name,
                     "confirmed_tps": manifest["publication"].get("measure", {}).get("confirmed_tps"),
-                    "coverage_percent": engine["coverage_percent"], "latency_coverage_percent": engine["latency_coverage_percent"],
-                    "latency": engine["latency"], "threshold_status": engine["threshold_status"],
+                    **{key: engine[key] for key in EXPERIMENTAL_COLUMNS}, "latency": engine["latency"],
                 })
         aggregates = {name: aggregate_engine(name, group, results) for name in sorted({row["engine"] for row in results})}
         configuration = json.loads(key)
@@ -321,7 +401,12 @@ def compare_reports(reports):
             spark, flink = (aggregates[name]["mean_of_run_p95_us"] for name in ("spark", "flink"))
             if spark is not None and flink is not None:
                 delta = spark - flink
+        expected_engines = {"spark", "flink"}
+        nominal_met = expected_engines == aggregates.keys() and all(
+            row["minimum_repetitions_met"] for row in aggregates.values()
+        )
         comparison.append({"configuration": configuration, "repetitions": results, "aggregates": aggregates,
+                           "nominal_protocol_met": nominal_met,
                            "sequential_spark_minus_flink_mean_run_p95_us": delta})
     return {"report_version": 1, "configurations": comparison}
 
@@ -339,24 +424,42 @@ def write_csv(path, columns, rows):
         writer.writerows(rows)
 
 
+def csv_values(data, columns):
+    return tuple(json.dumps(data[key]) if isinstance(data[key], list) else data[key] for key in columns)
+
+
+def quality_description(row):
+    individual = ", ".join(row["exclusion_reasons"]) or "aucun"
+    comparison = ", ".join(row["comparison_exclusion_reasons"]) or "aucun"
+    return (f"Éligibilité individuelle **{'oui' if row['experimental_eligible'] else 'non'}** · "
+            f"Motifs individuels **{individual}** · "
+            f"Comparaison principale **{'oui' if row['comparison_eligible'] else 'non'}** · "
+            f"Motifs de comparaison **{comparison}** · "
+            f"Statut du seuil **{row['threshold_status']}** "
+            f"({'concluant' if row['threshold_conclusive'] else 'non concluant'}).")
+
+
 def write_run(output, report):
     output.mkdir(parents=True)
     write_json(output / "report.json", report)
     manifest = report["manifest"]
     summaries = []
-    latency_columns = ("count", "min_us", "p50_us", "p95_us", "mean_us", "max_us", "over_5s", "at_most_5s", "over_5s_percent")
-    detection_columns = ("expected", "received_expected", "coverage_percent", "precision_percent", "recall_percent",
-                         "latency_coverage_percent", "invalid_metadata_messages", "duplicates", "kafka_replays", "threshold_status")
+    detection_columns = ("precision_percent", "recall_percent", "invalid_metadata_messages", "duplicates", "kafka_replays")
+    pair_columns = ("count", "expected", "unpaired", "paired_coverage_percent", "comparison_eligible")
+    pair = report["paired"]
+    pair_values = tuple(pair[key] for key in pair_columns) if pair is not None else (None,) * len(pair_columns)
     for engine in report["engines"].values():
         summaries.append((
             manifest["run_id"], manifest["mode"], manifest["repetition"], manifest["status"], engine["engine"],
             manifest["publication"].get("measure", {}).get("confirmed_tps"),
             len(engine["missing"]), len(engine["unexpected"]), len(engine["expected_without_valid_latency"]),
-            len(engine["alerts_for_unconfirmed_transactions"]), *(engine[key] for key in detection_columns),
-            *(engine["latency"][key] for key in latency_columns),
+            len(engine["alerts_for_unconfirmed_transactions"]), *csv_values(engine, detection_columns),
+            *csv_values(engine, EXPERIMENTAL_COLUMNS), *csv_values(engine["latency"], LATENCY_COLUMNS), *pair_values,
         ))
     columns = ("run_id", "mode", "repetition", "status", "engine", "confirmed_tps", "missing", "unexpected",
-               "expected_without_valid_latency", "alerts_for_unconfirmed_transactions", *detection_columns, *latency_columns)
+               "expected_without_valid_latency", "alerts_for_unconfirmed_transactions", *detection_columns,
+               *EXPERIMENTAL_COLUMNS, *LATENCY_COLUMNS,
+               "paired_count", "paired_expected", "unpaired_count", "paired_coverage_percent", "paired_comparison_eligible")
     write_csv(output / "summary.csv", columns, summaries)
     write_csv(output / "latencies.csv", ("engine", "transaction_id", "latency_us"), (
         (engine, txid, latency) for engine, data in report["engines"].items()
@@ -368,12 +471,12 @@ def write_run(output, report):
                   (tuple(pair[key] for key in pair_fields) for pair in report["paired"]["pairs"]))
 
     lines = [f"# Risky Merchant — {manifest['run_id']}", "",
-             f"Mode **{manifest['mode']}** · Répétition **{manifest['repetition']}** · État **{manifest['status']}**",
+             f"Mode **{manifest['mode']}** · Répétition **{manifest['repetition']}** · État technique **{manifest['status']}**",
              "", f"Fin de campagne **{manifest['end_reason'] or 'n/d'}**", "",
              f"Dataset **{manifest['inputs']['dataset_sha256']}** · Watchlist **{manifest['inputs']['watchlist_sha256']}**", "",
              f"Transactions/s demandées **{manifest['workload']['requested_tps']}** · confirmées en mesure "
              f"**{number(manifest['publication'].get('measure', {}).get('confirmed_tps'))}**", "",
-             "| Moteur | Attendues | Reçues | Manquantes | Inattendues | Couverture % | Valides | P50 µs | P95 µs | Max µs | > 5 s |",
+             "| Moteur | Attendues | Reçues | Manquantes | Inattendues | Couverture détection % | Valides | P50 µs | P95 µs | Max µs | > 5 s |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for engine in report["engines"].values():
         stats = engine["latency"]
@@ -390,11 +493,14 @@ def write_run(output, report):
         lines.append("| " + " | ".join((engine["engine"], *(number(value) for value in values))) + " |")
     if report["paired"] is not None:
         pair = report["paired"]
-        lines.extend(("", f"**{pair['count']}** transactions attendues appariées. "
+        interpretation = "Éligible" if pair["comparison_eligible"] else "Descriptive, non concluante"
+        lines.extend(("", f"**{pair['count']}** transactions appariées sur **{pair['expected']}** attendues · "
+                      f"**{pair['unpaired']}** non appariées · Couverture appariée **{number(pair['paired_coverage_percent'])} %**.",
+                      f"Comparaison appariée **{interpretation}**. "
                       f"Médiane Spark moins Flink **{number(pair['spark_minus_flink']['p50_us'])} µs**."))
     lines.extend(("", "## Qualité et limites", ""))
     for engine in report["engines"].values():
-        lines.append(f"- **{engine['engine']}** · Statut du seuil **{engine['threshold_status']}** · "
+        lines.append(f"- **{engine['engine']}** · {quality_description(engine)} "
                      f"Anomalies de métadonnées **{engine['invalid_metadata_messages']}** · "
                      f"Doublons **{engine['duplicates']}** · Relectures **{engine['kafka_replays']}**.")
     lines.extend(("", "Les percentiles utilisent le rang le plus proche, sans interpolation. "
@@ -412,37 +518,60 @@ def write_comparison(output, report):
     repetitions = []
     aggregates = []
     lines = ["# Comparaison des répétitions Risky Merchant", "",
-             "Les agrégats incluent les campagnes complètes. Les répétitions écartées figurent avec leur état et leur raison.",
+             "Les agrégats utilisent les répétitions éligibles à la comparaison principale.",
+             "Chaque répétition reste visible, avec ses statistiques et ses motifs d'exclusion.",
              "La moyenne des P95 par répétition et le P95 des mesures brutes regroupées sont affichés séparément.", ""]
+    aggregate_fields = (
+        "runs_with_latency", "mean_of_run_p95_us", "complete_runs", "minimum_repetitions_met",
+        "total_runs", "individually_eligible_runs", "eligible_runs", "excluded_run_count",
+        "mean_of_run_p50_us", "mean_of_run_latency_us", "mean_of_run_over_5s_percent",
+        "mean_of_run_coverage_percent", "mean_of_run_confirmed_tps",
+    )
     for index, group in enumerate(report["configurations"], 1):
         config = group["configuration"]
+        status = ("Minimum de trois répétitions éligibles par moteur atteint."
+                  if group["nominal_protocol_met"] else
+                  "Protocole nominal non satisfait. Les agrégats sont provisoires.")
         lines.extend((
             f"## Configuration {index} · {config['protocol']} · {config['workload']['requested_tps']} TPS demandées", "",
-            "| Campagne | Moteur | Répétition | État | Raison | TPS confirmées | Couverture % | P95 µs |",
-            "|---|---|---:|---|---|---:|---:|---:|",
+            status, "",
+            "| Run | Moteur | Rép. | État technique | TPS confirmées | Attendues | Reçues | Valides | Détection % | Latence % | P50 µs | P95 µs | Moyenne µs | Max µs | > 5 s observés |",
+            "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ))
         for row in group["repetitions"]:
-            record = (index, row["run_id"], row["engine"], row["repetition"], row["status"], row["end_reason"],
-                      row["confirmed_tps"], row["coverage_percent"], row["latency"]["p95_us"])
-            repetitions.append(record)
-            shown = (*record[1:5], record[5] or "", *(number(value) for value in record[6:]))
-            lines.append("| " + " | ".join(map(str, shown)) + " |")
-        lines.extend(("", "| Moteur | Répétitions avec latence | Moyenne des P95 µs | P95 regroupé µs |",
-                      "|---|---:|---:|---:|"))
+            stats = row["latency"]
+            repetitions.append((index, row["run_id"], row["engine"], row["repetition"], row["status"],
+                                row["end_reason"], row["confirmed_tps"], *csv_values(row, EXPERIMENTAL_COLUMNS),
+                                *csv_values(stats, LATENCY_COLUMNS)))
+            values = (row["confirmed_tps"], row["expected"], row["received_expected"], stats["count"],
+                      row["coverage_percent"], row["latency_coverage_percent"], stats["p50_us"], stats["p95_us"],
+                      stats["mean_us"], stats["max_us"], stats["over_5s"])
+            cells = (row["run_id"], row["engine"], str(row["repetition"]), row["technical_status"],
+                     *(number(value) for value in values))
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+        for row in group["repetitions"]:
+            lines.append(f"- **{row['run_id']} / {row['engine']}** · {quality_description(row)} "
+                         f"Fin de campagne **{row['end_reason'] or 'n/d'}**.")
+        lines.extend(("", "| Moteur | Total | Complètes | Éligibles comparaison | Exclues | Moyenne des P50 µs | Moyenne des P95 µs | P95 regroupé µs |",
+                      "|---|---:|---:|---:|---:|---:|---:|---:|"))
         for engine, row in group["aggregates"].items():
-            args = (engine, row["runs_with_latency"], row["mean_of_run_p95_us"], row["pooled_raw_latency"]["p95_us"])
-            aggregates.append((index, *args, row["complete_runs"], row["minimum_repetitions_met"]))
-            lines.append("| " + " | ".join(map(str, (*args[:2], number(args[2]), number(args[3])))) + " |")
+            pooled = row["pooled_raw_latency"]
+            aggregates.append((index, engine, *csv_values(row, aggregate_fields), *csv_values(pooled, LATENCY_COLUMNS),
+                               group["nominal_protocol_met"]))
+            values = (row["total_runs"], row["complete_runs"], row["eligible_runs"], row["excluded_run_count"],
+                      row["mean_of_run_p50_us"], row["mean_of_run_p95_us"], pooled["p95_us"])
+            lines.append("| " + " | ".join((engine, *(number(value) for value in values))) + " |")
         delta = group["sequential_spark_minus_flink_mean_run_p95_us"]
         if delta is not None:
-            lines.extend(("", f"Écart séquentiel de la moyenne des P95, Spark moins Flink **{number(delta)} µs**."))
-        if any(not row["minimum_repetitions_met"] for row in group["aggregates"].values()):
-            lines.extend(("", "Moins de trois répétitions complètes avec latence pour au moins un moteur."))
+            label = "Écart séquentiel" if group["nominal_protocol_met"] else "Écart séquentiel provisoire"
+            lines.extend(("", f"{label} de la moyenne des P95, Spark moins Flink **{number(delta)} µs**."))
         lines.append("")
     write_csv(output / "repetitions.csv", ("configuration", "run_id", "engine", "repetition", "status", "end_reason",
-                                         "confirmed_tps", "coverage_percent", "p95_us"), repetitions)
-    write_csv(output / "aggregates.csv", ("configuration", "engine", "runs_with_latency", "mean_of_run_p95_us",
-                                         "pooled_raw_p95_us", "complete_runs", "minimum_repetitions_met"), aggregates)
+                                         "confirmed_tps", *EXPERIMENTAL_COLUMNS, *LATENCY_COLUMNS), repetitions)
+    write_csv(output / "aggregates.csv", ("configuration", "engine", *aggregate_fields,
+                                         *(f"pooled_raw_{key}" for key in LATENCY_COLUMNS), "nominal_protocol_met"),
+              aggregates)
     (output / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

@@ -89,6 +89,9 @@ def test_report_separates_detection_latency_transport_and_paired_samples():
     assert {row["reason"] for row in data["anomalies"]} == {"timestamp_missing", "invalid_json"}
     paired = data["paired"]
     assert paired["count"] == 1 and paired["spark_minus_flink"]["p50_us"] == 1_000
+    assert paired["expected"] == 3 and paired["unpaired"] == 2
+    assert paired["paired_coverage_percent"] == pytest.approx(100 / 3)
+    assert not paired["comparison_eligible"]
     assert paired["flink_faster_percent"] == 100 and paired["spark_faster_percent"] == 0
 
 
@@ -102,7 +105,7 @@ def test_report_separates_detection_latency_transport_and_paired_samples():
 def test_threshold_interpretation_requires_coverage_and_campaign_status(status, latency, expected):
     truth = {"tx": {"expected": True, "phase": "measure"}}
     observed = [message(0, "spark", "tx", latency=latency)]
-    result = report.assess_engine("spark", {"status": status}, truth,
+    result = report.assess_engine("spark", {"status": status, "engines": ["spark"]}, truth,
                                   {"tx": {"phase": "measure", "sent_at": STAMP}}, observed)
     assert result["threshold_status"] == expected
 
@@ -191,7 +194,87 @@ def test_unsealed_attempt_requires_explicit_report_recovery(stored_campaign):
     assert campaign.read_json(inputs / campaign.MANIFEST)["status"] == "running"
 
 
-def sample_report(run_id, repetition, values, *, mode="spark", digest="same-dataset", status="complete"):
+@pytest.mark.parametrize(("case", "expected_reasons", "threshold", "exceedances"), [
+    ("within", [], "all_valid_samples_at_most_5s", 0),
+    ("over", [], "exceedances", 1),
+    ("partial", ["missing_valid_latency"], "insufficient_coverage_or_quality", 0),
+    ("partial_over", ["missing_valid_latency"], "insufficient_coverage_or_quality", 1),
+    ("no_expected", ["no_expected_alerts", "no_valid_measurements"], "no_data", 0),
+    ("no_latencies", ["missing_valid_latency", "no_valid_measurements"], "no_data", 0),
+    ("unexpected", ["unexpected_alerts"], "insufficient_coverage_or_quality", 0),
+    ("unconfirmed", ["unconfirmed_input_alerts"], "insufficient_coverage_or_quality", 0),
+    ("wrong_sent_at", ["missing_valid_latency", "sent_at_mismatch"], "insufficient_coverage_or_quality", 0),
+    ("unselected", ["engine_not_selected"], "insufficient_coverage_or_quality", 0),
+])
+def test_experimental_eligibility_is_separate_from_detection_and_threshold(case, expected_reasons, threshold, exceedances):
+    truth = {"a": {"expected": True, "phase": "measure"}}
+    confirmed = {"a": {"phase": "measure", "sent_at": STAMP}}
+    rows = [message(0, "spark", "a", latency=5_000_001 if case in {"over", "partial_over"} else 5_000_000)]
+    if case in {"partial", "partial_over", "wrong_sent_at"}:
+        truth["b"] = {"expected": True, "phase": "measure"}
+        confirmed["b"] = {"phase": "measure", "sent_at": STAMP}
+        wrong_stamp = case == "wrong_sent_at"
+        rows.append(message(1, "spark", "b", latency=1 if wrong_stamp else None,
+                            sent_at="2025-01-01T00:00:00.123455Z" if wrong_stamp else None,
+                            invalid=0 if wrong_stamp else 1))
+    elif case == "no_expected":
+        truth, confirmed, rows = {}, {}, []
+    elif case == "no_latencies":
+        rows = [message(0, "spark", "a", sent_at=None, invalid=1)]
+    elif case == "unexpected":
+        rows.append(message(1, "spark", "unknown", latency=1))
+    elif case == "unconfirmed":
+        truth["not-acknowledged"] = {"expected": True, "phase": "measure"}
+        rows.append(message(1, "spark", "not-acknowledged", latency=1))
+
+    manifest = {"status": "complete", "engines": ["flink" if case == "unselected" else "spark"]}
+    result = report.assess_engine("spark", manifest, truth, confirmed, rows)
+    assert result["technical_status"] == "complete"
+    assert result["exclusion_reasons"] == expected_reasons
+    assert result["experimental_eligible"] is (not expected_reasons)
+    assert result["threshold_conclusive"] is (not expected_reasons)
+    assert result["threshold_status"] == threshold
+    assert result["latency"]["over_5s"] == exceedances
+    if case in {"partial", "partial_over", "wrong_sent_at"}:
+        assert result["coverage_percent"] == 100
+        assert result["latency_coverage_percent"] == 50
+        assert result["expected_with_valid_latency"] == 1
+
+
+def test_first_persisted_wrong_sent_at_remains_ineligible_after_correct_copy(stored_campaign, tmp_path):
+    inputs, _ = stored_campaign
+    manifest = campaign.read_json(inputs / campaign.MANIFEST)
+    manifest.update(status="complete", end_reason="expected_alerts_observed_after_drain")
+    database = tmp_path / "first-measurement.sqlite"
+    kafka = manifest["kafka"]
+    with closing(open_database(database)) as db:
+        initialize(db, run_id=manifest["run_id"], group_id=kafka["monitor_group"], bootstrap_servers=kafka["broker"],
+                   spark_topic=kafka["spark_topic"], flink_topic=kafka["flink_topic"], starting_offsets=kafka["monitor_offsets"])
+        topic = kafka["spark_topic"]
+        assign_offsets(db, [PartitionBounds(topic, 0, 0, 3, None)], "earliest")
+        for offset, txid, stamp in (
+            (0, "tx-00000001", "2025-01-01T00:00:00.123455Z"), (1, "tx-00000001", STAMP), (2, "tx-00000002", STAMP),
+        ):
+            payload = {"transaction_id": txid, "run_id": manifest["run_id"], "engine": "spark",
+                       "rule": "risky_merchant", "fraud_score": 0.7, "phase": "measure", "sent_at": stamp}
+            observation = observe(json.dumps(payload).encode(), txid.encode(), run_id=manifest["run_id"],
+                                  engine="spark", received_at=SENT + timedelta(microseconds=10))
+            assert observation.latency_us is not None
+            persist(db, topic, 0, offset, observation)
+        manifest["drain"] = {"monitor_offsets": campaign.partition_watermarks(db), "kafka_replays": []}
+
+    campaign.write_json(inputs / campaign.MANIFEST, manifest)
+    data = report.run_report(inputs, database)
+    spark = data["engines"]["spark"]
+    assert spark["coverage_percent"] == 100 and spark["latency_coverage_percent"] == 50
+    assert spark["samples_us"] == {"tx-00000002": 10}
+    assert spark["sent_at_mismatch_alerts"] == ["tx-00000001"]
+    assert spark["exclusion_reasons"] == ["missing_valid_latency", "sent_at_mismatch"]
+    assert spark["duplicates"] == 1 and not spark["comparison_eligible"]
+    assert [anomaly["reason"] for anomaly in data["anomalies"]] == ["metadata_conflict"]
+
+
+def sample_report(run_id, repetition, values, *, mode="spark", digest="same-dataset", status="complete", partial_engines=()):
     engines = list(campaign.ENGINES[mode])
     manifest = {
         "run_id": run_id, "repetition": repetition, "mode": mode, "engines": engines,
@@ -201,11 +284,20 @@ def sample_report(run_id, repetition, values, *, mode="spark", digest="same-data
         "observations": {"hardware": None}, "status": status, "end_reason": "fixture-state",
         "publication": {"measure": {"confirmed_tps": 20.0}},
     }
-    return {"report_version": 1, "manifest": manifest, "engines": {
-        engine: {"samples_us": {str(i): value for i, value in enumerate(values)},
-                 "latency": report.latency_statistics(values), "coverage_percent": 100, "latency_coverage_percent": 100,
-                 "threshold_status": "all_valid_samples_at_most_5s"} for engine in engines
-    }}
+    reports = {}
+    for engine in engines:
+        samples = {str(i): value for i, value in enumerate(values)}
+        without_latency = [str(len(values) - 1)] if engine in partial_engines else []
+        for missing in without_latency:
+            del samples[missing]
+        reports[engine] = {
+            "expected": len(values), "received_expected": len(values), "expected_without_valid_latency": without_latency,
+            "unexpected": [], "alerts_for_unconfirmed_transactions": [], "samples_us": samples,
+            "latency": report.latency_statistics(list(samples.values())), "coverage_percent": 100,
+            "latency_coverage_percent": report.percentage(len(samples), len(values)),
+            "threshold_status": "all_valid_samples_at_most_5s",
+        }
+    return {"report_version": 1, "manifest": manifest, "engines": reports}
 
 
 def test_aggregates_name_pooled_p95_separately_and_keep_every_repetition(tmp_path):
@@ -221,7 +313,10 @@ def test_aggregates_name_pooled_p95_separately_and_keep_every_repetition(tmp_pat
     assert spark["mean_of_run_p95_us"] == 4_000
     assert spark["pooled_raw_latency"]["p95_us"] == 1_000
     assert spark["minimum_repetitions_met"]
-    assert spark["excluded_runs"] == [{"run_id": "spark-3", "status": "missing_alerts", "reason": "fixture-state"}]
+    assert spark["excluded_runs"] == [{
+        "run_id": "spark-3", "status": "missing_alerts", "reason": "fixture-state",
+        "exclusion_reasons": ["technical_status_not_complete"],
+    }]
     assert group["sequential_spark_minus_flink_mean_run_p95_us"] == 3_000
     output = tmp_path / "comparison"
     report.write_comparison(output, result)
@@ -236,3 +331,123 @@ def test_aggregation_rejects_reused_identity(other_id, expectation):
     second = sample_report(other_id, 1, [2])
     with pytest.raises(ValueError, match=expectation):
         report.compare_reports([first, second])
+
+
+
+def test_partial_complete_run_is_excluded_but_eligible_slow_runs_stay():
+    runs = [
+        sample_report("ok", 1, [1, 5_000_000]),
+        sample_report("slow", 2, [5_000_001, 10_000_000]),
+        sample_report("partial", 3, [50_000_000, 1], partial_engines=("spark",)),
+    ]
+    group, = report.compare_reports(runs)["configurations"]
+    stats = group["aggregates"]["spark"]
+    assert (stats["total_runs"], stats["complete_runs"], stats["eligible_runs"], stats["excluded_run_count"]) == (3, 3, 2, 1)
+    assert stats["included_run_ids"] == ["ok", "slow"]
+    assert not stats["minimum_repetitions_met"] and not group["nominal_protocol_met"]
+    assert stats["mean_of_run_p50_us"] == 2_500_001
+    assert stats["mean_of_run_p95_us"] == 7_500_000
+    assert stats["pooled_raw_latency"]["max_us"] == 10_000_000
+    assert stats["pooled_raw_latency"]["over_5s"] == 2
+    assert stats["pooled_raw_latency"]["over_5s_percent"] == 50
+    assert stats["excluded_runs"][0]["exclusion_reasons"] == ["missing_valid_latency"]
+    partial = next(row for row in group["repetitions"] if row["run_id"] == "partial")
+    assert partial["latency"]["max_us"] == 50_000_000
+    assert partial["latency"]["over_5s"] == 1
+    assert not partial["threshold_conclusive"]
+
+
+def test_simultaneous_repetitions_use_the_same_selected_runs_for_both_engines(tmp_path):
+    runs = [
+        sample_report("sim-1", 1, [1, 2], mode="simultaneous"),
+        sample_report("sim-2", 2, [3, 5_000_001], mode="simultaneous"),
+        sample_report("sim-3", 3, [99, 100], mode="simultaneous", partial_engines=("flink",)),
+    ]
+    comparison = report.compare_reports(runs)
+    group, = comparison["configurations"]
+    spark, flink = (group["aggregates"][name] for name in ("spark", "flink"))
+    assert spark["included_run_ids"] == flink["included_run_ids"] == ["sim-1", "sim-2"]
+    assert spark["individually_eligible_runs"] == 3 and flink["individually_eligible_runs"] == 2
+    assert spark["eligible_runs"] == flink["eligible_runs"] == 2
+    assert spark["pooled_raw_latency"] == flink["pooled_raw_latency"]
+    assert spark["pooled_raw_latency"]["over_5s"] == 1 and not group["nominal_protocol_met"]
+    partial = {row["engine"]: row for row in group["repetitions"] if row["run_id"] == "sim-3"}
+    assert partial["spark"]["experimental_eligible"] and not partial["spark"]["comparison_eligible"]
+    assert not partial["flink"]["experimental_eligible"] and not partial["flink"]["comparison_eligible"]
+    assert "other_engine_ineligible:flink" in partial["spark"]["comparison_exclusion_reasons"]
+    assert partial["flink"]["latency"]["p95_us"] == 99
+
+    output = tmp_path / "comparison"
+    report.write_comparison(output, comparison)
+    assert campaign.read_json(output / "comparison.json") == comparison
+    with (output / "repetitions.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    line = next(row for row in rows if row["run_id"] == "sim-3" and row["engine"] == "flink")
+    assert line["technical_status"] == "complete"
+    assert (line["expected"], line["received_expected"], line["count"]) == ("2", "2", "1")
+    assert line["experimental_eligible"] == line["comparison_eligible"] == "False"
+    assert json.loads(line["exclusion_reasons"]) == ["missing_valid_latency"]
+    assert line["threshold_status"] == "insufficient_coverage_or_quality"
+    assert (line["p50_us"], line["p95_us"], line["mean_us"], line["max_us"], line["over_5s"]) == ("99", "99", "99.0", "99", "0")
+    with (output / "aggregates.csv").open(newline="", encoding="utf-8") as stream:
+        totals = list(csv.DictReader(stream))
+    assert all(row["eligible_runs"] == "2" and row["excluded_run_count"] == "1" for row in totals)
+    markdown = (output / "comparison.md").read_text(encoding="utf-8")
+    assert "Protocole nominal non satisfait" in markdown
+    assert "other_engine_ineligible:flink" in markdown and "missing_valid_latency" in markdown
+    assert "Détection %" in markdown and "Latence %" in markdown and "Statut du seuil" in markdown
+    full, = report.compare_reports([
+        *runs[:2], sample_report("sim-3", 3, [99, 100], mode="simultaneous"),
+    ])["configurations"]
+    assert full["nominal_protocol_met"]
+    assert all(data["included_run_ids"] == ["sim-1", "sim-2", "sim-3"] for data in full["aggregates"].values())
+
+
+def test_paired_partial_and_individual_exports_keep_coverage_and_conclusion(tmp_path):
+    manifest = sample_report("with-pairs", 1, [1, 2], mode="simultaneous")["manifest"]
+    manifest["inputs"]["watchlist_sha256"] = "frozen-list"
+    truth = {txid: {"expected": True, "phase": "measure"} for txid in ("a", "b")}
+    confirmed = {txid: {"stage": "measure", "phase": "measure", "sent_at": STAMP} for txid in truth}
+    messages = [
+        message(0, "spark", "a", latency=1), message(1, "spark", "b", latency=5_000_001),
+        message(0, "flink", "a", latency=2), message(1, "flink", "b", sent_at=None, invalid=1),
+    ]
+    result = report.assemble(manifest, truth, confirmed, messages, [])
+    paired = result["paired"]
+    assert (paired["expected"], paired["count"], paired["unpaired"], paired["paired_coverage_percent"]) == (2, 1, 1, 50)
+    assert not paired["comparison_eligible"] and paired["pairs"][0]["spark_minus_flink_us"] == -1
+
+    output = tmp_path / "individual"
+    report.write_run(output, result)
+    data = campaign.read_json(output / "report.json")
+    assert data["engines"]["spark"]["threshold_status"] == "exceedances"
+    assert data["engines"]["spark"]["experimental_eligible"] and not data["engines"]["spark"]["comparison_eligible"]
+    with (output / "summary.csv").open(newline="", encoding="utf-8") as stream:
+        rows = {row["engine"]: row for row in csv.DictReader(stream)}
+    assert rows["spark"]["over_5s"] == "1"
+    assert rows["flink"]["latency_coverage_percent"] == "50.0"
+    assert rows["flink"]["comparison_eligible"] == "False"
+    assert rows["flink"]["paired_count"] == "1" and rows["flink"]["paired_comparison_eligible"] == "False"
+    markdown = (output / "report.md").read_text(encoding="utf-8")
+    assert "Descriptive, non concluante" in markdown
+    assert "100.000000" in markdown and "50.000000" in markdown
+    assert "missing_valid_latency" in markdown
+
+
+def test_sequential_comparison_labels_insufficient_eligible_repetitions(tmp_path):
+    runs = [sample_report(f"spark-{i}", i, [1]) for i in range(1, 4)]
+    runs.extend((
+        sample_report("flink-1", 1, [5_000_001], mode="flink"),
+        sample_report("flink-2", 2, [9, 10], mode="flink", partial_engines=("flink",)),
+    ))
+    comparison = report.compare_reports(runs)
+    group, = comparison["configurations"]
+    assert group["configuration"]["protocol"] == "sequential" and not group["nominal_protocol_met"]
+    assert group["aggregates"]["spark"]["eligible_runs"] == 3
+    assert group["aggregates"]["flink"]["eligible_runs"] == 1
+    assert group["aggregates"]["flink"]["pooled_raw_latency"]["max_us"] == 5_000_001
+    output = tmp_path / "sequential"
+    report.write_comparison(output, comparison)
+    page = (output / "comparison.md").read_text(encoding="utf-8")
+    assert "Protocole nominal non satisfait" in page
+    assert "Écart séquentiel provisoire" in page
