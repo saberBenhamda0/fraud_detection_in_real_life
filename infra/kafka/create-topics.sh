@@ -7,6 +7,8 @@ PARTITIONS="${KAFKA_TRANSACTIONS_PARTITIONS:-6}"
 REPLICATION="${KAFKA_REPLICATION_FACTOR:-3}"
 TRANSACTIONS_TOPIC="${KAFKA_TRANSACTIONS_TOPIC:-transactions}"
 ALERTS_TOPIC="${KAFKA_ALERTS_TOPIC:-alertes}"
+SPARK_BENCH_TOPIC="${KAFKA_SPARK_BENCHMARK_ALERTS_TOPIC:-alerts-spark-benchmark}"
+FLINK_BENCH_TOPIC="${KAFKA_FLINK_BENCHMARK_ALERTS_TOPIC:-alerts-flink-benchmark}"
 KAFKA_TOPICS="${KAFKA_TOPICS_BIN:-/opt/kafka/bin/kafka-topics.sh}"
 MIN_ISR="${KAFKA_MIN_INSYNC_REPLICAS:-2}"
 if [[ "${REPLICATION}" -lt "${MIN_ISR}" ]]; then
@@ -78,6 +80,16 @@ create_topic() {
   echo "Topic ${topic} is ready (${PARTITIONS} partitions, replication ${REPLICATION})"
 }
 
+# The four topics must be distinct, otherwise engines and the monitor would mix results.
+if [[ "${TRANSACTIONS_TOPIC}" == "${ALERTS_TOPIC}" || "${TRANSACTIONS_TOPIC}" == "${SPARK_BENCH_TOPIC}" ||
+      "${TRANSACTIONS_TOPIC}" == "${FLINK_BENCH_TOPIC}" || "${ALERTS_TOPIC}" == "${SPARK_BENCH_TOPIC}" ||
+      "${ALERTS_TOPIC}" == "${FLINK_BENCH_TOPIC}" || "${SPARK_BENCH_TOPIC}" == "${FLINK_BENCH_TOPIC}" ]]; then
+  echo "transactions, alertes and the two benchmark topics must all be distinct." >&2
+  exit 2
+fi
+
 create_topic "${TRANSACTIONS_TOPIC}"
 create_topic "${ALERTS_TOPIC}"
+create_topic "${SPARK_BENCH_TOPIC}"
+create_topic "${FLINK_BENCH_TOPIC}"
 "${KAFKA_TOPICS}" --bootstrap-server "${BOOTSTRAP}" --describe

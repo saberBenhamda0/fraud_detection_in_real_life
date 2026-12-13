@@ -1,8 +1,15 @@
 name: paytanja
 
+# One stack, no profiles: `docker compose --env-file .env up -d` starts everything.
+# All BENCHMARK_* variables and the main variables live in the single infra/.env.
+
+# ---------------------------------------------------------------- anchors
+x-kafka-bootstrap: &kafka-bootstrap kafka-1:9092,kafka-2:9092,kafka-3:9092
+
 x-kafka-common: &kafka-common
   image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
   networks: [paytanja]
+  mem_limit: ${KAFKA_BROKER_MEMORY:-640m}
   environment: &kafka-env
     CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set KAFKA_CLUSTER_ID in infra/.env}
     KAFKA_PROCESS_ROLES: broker,controller
@@ -16,11 +23,20 @@ x-kafka-common: &kafka-common
     KAFKA_MIN_INSYNC_REPLICAS: 2
     KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
   healthcheck:
-    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    test: ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xms64m -Xmx192m' /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
     interval: 10s
-    timeout: 10s
+    timeout: 12s
     retries: 12
+
+x-watchlist: &watchlist
+  type: bind
+  source: ${BENCHMARK_WATCHLIST_PATH:-${BENCHMARK_CAMPAIGN_DIR:?set the absolute campaign directory}/risky_merchants.json}
+  target: /campaign/risky_merchants.json
+  read_only: true
+  bind:
+    create_host_path: false
 
 x-spark-common: &spark-common
   build:
@@ -43,8 +59,19 @@ x-spark-common: &spark-common
     - warehouse:/opt/warehouse
     - checkpoints:/opt/checkpoints
     - ivy-cache:/root/.ivy2
+    - *watchlist
+
+x-flink: &flink
+  image: paytanja-flink-benchmark:2.3.1-kafka-5.1.0
+  build:
+    context: ..
+    dockerfile: infra/flink/Dockerfile
+  networks: [paytanja]
+  volumes: [flink-checkpoints:/opt/flink/checkpoints]
+  restart: unless-stopped
 
 services:
+  # ================================================================ Kafka (3 brokers)
   kafka-1:
     <<: *kafka-common
     container_name: kafka-1
@@ -81,38 +108,8 @@ services:
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:19094
     volumes: [kafka-3-data:/var/lib/kafka/data]
 
-
-  kafka-ui:
-    image: ghcr.io/kafbat/kafka-ui:latest   # pin a specific version
-    container_name: kafka-ui
-    networks: [paytanja]
-    depends_on:
-      kafka-1: {condition: service_healthy}
-    ports: ["8088:8080"]
-    environment:
-      KAFKA_CLUSTERS_0_NAME: paytanja
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
-
-  grafana:
-    image: ${GRAFANA_IMAGE:-grafana/grafana:11.6.1}
-    container_name: grafana
-    networks: [paytanja]
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-    ports: ["3000:3000"]
-    environment:
-      GF_INSTALL_PLUGINS: hamedkarbasi93-kafka-datasource 1.10.0
-      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in infra/.env}
-      GF_USERS_ALLOW_SIGN_UP: "false"
-      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka-1:9092,kafka-2:9092,kafka-3:9092}
-    volumes:
-      - grafana-data:/var/lib/grafana
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
-    restart: unless-stopped
-
+  # Creates: transactions, alertes, alerts-spark-benchmark, alerts-flink-benchmark.
+  # create-topics.sh must create the two benchmark topics from these variables.
   kafka-init:
     image: ${KAFKA_IMAGE:-apache/kafka:3.9.0}
     container_name: kafka-init
@@ -123,20 +120,37 @@ services:
       kafka-3: {condition: service_healthy}
     env_file: [.env]
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+      KAFKA_SPARK_BENCHMARK_ALERTS_TOPIC: ${BENCHMARK_SPARK_ALERTS_TOPIC:-alerts-spark-benchmark}
+      KAFKA_FLINK_BENCHMARK_ALERTS_TOPIC: ${BENCHMARK_FLINK_ALERTS_TOPIC:-alerts-flink-benchmark}
+      KAFKA_HEAP_OPTS: "-Xms64m -Xmx192m"
     volumes:
       - ./kafka/create-topics.sh:/init-topics.sh:ro
     entrypoint: ["/bin/bash", "/init-topics.sh"]
     restart: "no"
 
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest   # pin a specific version
+    container_name: kafka-ui
+    networks: [paytanja]
+    mem_limit: 512m
+    depends_on:
+      kafka-1: {condition: service_healthy}
+    ports: ["8088:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: paytanja
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: *kafka-bootstrap
+
+  # ================================================================ Cassandra
   cassandra:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0}
     container_name: cassandra
     networks: [paytanja]
+    mem_limit: 1280m
     ports: ["9042:9042"]
     environment:
       CASSANDRA_CLUSTER_NAME: paytanja-dev
-      CASSANDRA_DC: dc1
+      CASSANDRA_DC: dc1          # must match keyspace {'dc_tanger': 1}
       CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
       MAX_HEAP_SIZE: 512M
       HEAP_NEWSIZE: 128M
@@ -162,12 +176,14 @@ services:
     entrypoint: ["/bin/bash", "/init.sh"]
     restart: "no"
 
+  # ================================================================ producer + API
   producer:
     build:
       context: ..
       dockerfile: infra/producer/Dockerfile
     container_name: producer
     networks: [paytanja]
+    mem_limit: 256m
     env_file: [.env]
     depends_on:
       kafka-init:
@@ -184,6 +200,7 @@ services:
       dockerfile: infra/services/Dockerfile
     container_name: api
     networks: [paytanja]
+    mem_limit: 256m
     env_file: [.env]
     depends_on:
       cassandra-init:
@@ -195,10 +212,12 @@ services:
       - ../storage:/opt/app/storage:ro
     restart: unless-stopped
 
+  # ================================================================ Spark
   spark-master:
     <<: *spark-common
     container_name: spark-master
     hostname: spark-master
+    mem_limit: 512m
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
     ports: ["8080:8080", "7077:7077", "4040:4040"]
 
@@ -206,47 +225,200 @@ services:
     <<: *spark-common
     container_name: spark-worker
     hostname: spark-worker
+    mem_limit: 1536m
     depends_on: [spark-master]
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     environment:
       SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
-      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1g}
     ports: ["8081:8081"]
 
+  # The single Spark job: all rules, including the watchlist rule.
+  # Alerts go to `alertes`; the benchmark rule also writes to the spark benchmark topic.
+  # submit-streaming.sh / the job must read these variables (see README).
   streaming:
     <<: *spark-common
     container_name: spark-streaming
     hostname: spark-streaming
+    mem_limit: 1280m
     depends_on:
-      spark-master:
-        condition: service_started
-      spark-worker:
-        condition: service_started
-      kafka-init:
-        condition: service_completed_successfully
-      cassandra-init:
-        condition: service_completed_successfully
-      cassandra:
-        condition: service_healthy
+      spark-master: {condition: service_started}
+      spark-worker: {condition: service_started}
+      kafka-init: {condition: service_completed_successfully}
+      cassandra-init: {condition: service_completed_successfully}
+      cassandra: {condition: service_healthy}
+    environment:
+      BENCHMARK_RUN_ID: ${BENCHMARK_RUN_ID:?set BENCHMARK_RUN_ID in infra/.env}
+      BENCHMARK_SPARK_ALERTS_TOPIC: ${BENCHMARK_SPARK_ALERTS_TOPIC:-alerts-spark-benchmark}
+      BENCHMARK_SPARK_GROUP_PREFIX: ${BENCHMARK_SPARK_GROUP_PREFIX:-paytanja-spark-benchmark}
+      BENCHMARK_WATCHLIST_PATH_IN_CONTAINER: /campaign/risky_merchants.json
+      BENCHMARK_WATCHLIST_SHA256: ${BENCHMARK_WATCHLIST_SHA256:?set the SHA-256 of the frozen watchlist}
     command: ["/bin/bash", "/opt/app/infra/spark/submit-streaming.sh"]
     ports: ["4041:4040"]
 
+  # ================================================================ Flink (always on)
+  flink-jobmanager:
+    <<: *flink
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    command: [jobmanager]
+    cpus: ${BENCHMARK_FLINK_JM_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_FLINK_JM_MEMORY:-896m}
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        rest.address: flink-jobmanager
+        rest.bind-address: 0.0.0.0
+        jobmanager.memory.process.size: ${BENCHMARK_FLINK_JM_PROCESS_MEMORY:-640m}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:8081/overview"]
+      start_period: 15s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  flink-taskmanager:
+    <<: *flink
+    depends_on:
+      flink-jobmanager: {condition: service_healthy}
+    command: [taskmanager]
+    cpus: ${BENCHMARK_FLINK_TM_CPUS:-1.5}
+    mem_limit: ${BENCHMARK_FLINK_TM_MEMORY:-1408m}
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: ${BENCHMARK_FLINK_SLOTS:-2}
+        taskmanager.memory.process.size: ${BENCHMARK_FLINK_TM_PROCESS_MEMORY:-1152m}
+
+  flink-sql-submit:
+    <<: *flink
+    restart: "no"
+    depends_on:
+      flink-jobmanager: {condition: service_healthy}
+      flink-taskmanager: {condition: service_started}
+      latency-monitor: {condition: service_healthy}
+    command: ["python3", "/opt/paytanja/submit_flink.py"]
+    cpus: ${BENCHMARK_FLINK_SQL_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_FLINK_SQL_MEMORY:-640m}
+    environment:
+      BENCHMARK_RUN_ID: ${BENCHMARK_RUN_ID:?set BENCHMARK_RUN_ID in infra/.env}
+      KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+      KAFKA_TRANSACTIONS_TOPIC: ${BENCHMARK_TRANSACTIONS_TOPIC:-transactions}
+      BENCHMARK_FLINK_ALERTS_TOPIC: ${BENCHMARK_FLINK_ALERTS_TOPIC:-alerts-flink-benchmark}
+      BENCHMARK_FLINK_GROUP_PREFIX: ${BENCHMARK_FLINK_GROUP_PREFIX:-paytanja-flink-benchmark}
+      BENCHMARK_WATCHLIST_SHA256: ${BENCHMARK_WATCHLIST_SHA256:?set the SHA-256 of the frozen watchlist}
+      BENCHMARK_STARTING_OFFSETS: ${BENCHMARK_STARTING_OFFSETS:-latest}
+      BENCHMARK_FLINK_PARALLELISM: ${BENCHMARK_FLINK_PARALLELISM:-2}
+      BENCHMARK_FLINK_CHECKPOINT_MS: ${BENCHMARK_FLINK_CHECKPOINT_MS:-10000}
+      BENCHMARK_FLINK_RESTORE_FROM: ${BENCHMARK_FLINK_RESTORE_FROM:-}
+      JAVA_TOOL_OPTIONS: "-Xms64m -Xmx${BENCHMARK_FLINK_SQL_HEAP:-384m}"
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+      - ./benchmark/submit_flink.py:/opt/paytanja/submit_flink.py:ro
+      - *watchlist
+
+  # ================================================================ latency monitor + Prometheus
+  latency-monitor:
+    image: paytanja-latency-monitor:0.26.0
+    build:
+      context: ..
+      dockerfile: infra/benchmark/Dockerfile
+    networks: [paytanja]
+    cpus: ${BENCHMARK_MONITOR_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_MONITOR_MEMORY:-256m}
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    command:
+      - consume
+      - --bootstrap-servers
+      - kafka-1:9092,kafka-2:9092,kafka-3:9092
+      - --run-id
+      - ${BENCHMARK_RUN_ID:?set BENCHMARK_RUN_ID in infra/.env}
+      - --spark-topic
+      - ${BENCHMARK_SPARK_ALERTS_TOPIC:-alerts-spark-benchmark}
+      - --flink-topic
+      - ${BENCHMARK_FLINK_ALERTS_TOPIC:-alerts-flink-benchmark}
+      - --group-prefix
+      - ${BENCHMARK_MONITOR_GROUP_PREFIX:-paytanja-latency-monitor}
+      - --starting-offsets
+      - ${BENCHMARK_MONITOR_STARTING_OFFSETS:-latest}
+      - --database
+      - /var/lib/paytanja/${BENCHMARK_SQLITE_FILENAME:-latency.sqlite}
+      - --metrics-host
+      - 0.0.0.0
+      - --metrics-port
+      - "8000"
+    volumes:
+      - sqlite-data:/var/lib/paytanja
+      - exports:/exports
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; assert any(float(line.split()[1]) == 1 for line in urlopen('http://127.0.0.1:8000/metrics', timeout=4) if line.startswith(b'paytanja_benchmark_collector_up '))"
+      interval: 15s
+      timeout: 6s
+      retries: 5
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.13.6-distroless@sha256:87693aa00ec4c4460b9ee0d24ae687a456c6c05a3969a6ef094e5252789fd1e7
+    container_name: prometheus
+    networks: [paytanja]
+    cpus: ${BENCHMARK_PROMETHEUS_CPUS:-0.5}
+    mem_limit: ${BENCHMARK_PROMETHEUS_MEMORY:-256m}
+    depends_on:
+      latency-monitor: {condition: service_healthy}
+    ports: ["19090:9090"]
+    volumes:
+      - ./prometheus/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  # ================================================================ ONE Grafana
+  # Datasources: Kafka plugin (live alerts) + Prometheus (latency). Put the benchmark
+  # datasource, provider and dashboard files inside ./grafana/provisioning and ./grafana/dashboards.
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:11.6.1}
+    container_name: grafana
+    networks: [paytanja]
+    mem_limit: 384m
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      prometheus: {condition: service_started}
+    ports: ["3000:3000"]
+    environment:
+      GF_INSTALL_PLUGINS: hamedkarbasi93-kafka-datasource 1.10.0
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in infra/.env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka-1:9092,kafka-2:9092,kafka-3:9092}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    restart: unless-stopped
+
+  # ================================================================ Airflow
   airflow-postgres:
-      image: postgres:16-alpine
-      container_name: airflow-postgres
-      networks: [paytanja]
-      environment:
-        POSTGRES_USER: airflow
-        POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in infra/.env}
-        POSTGRES_DB: airflow
-      volumes:
-        - airflow-pg-data:/var/lib/postgresql/data
-      mem_limit: 256m
-      healthcheck:
-        test: ["CMD-SHELL", "pg_isready -U airflow"]
-        interval: 10s
-        timeout: 5s
-        retries: 10
+    image: postgres:16-alpine
+    container_name: airflow-postgres
+    networks: [paytanja]
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in infra/.env}
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-pg-data:/var/lib/postgresql/data
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   airflow:
     build:
@@ -277,8 +449,6 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - airflow-logs:/opt/airflow/logs
 
-
-
 networks:
   paytanja:
     name: paytanja
@@ -294,3 +464,7 @@ volumes:
   airflow-pg-data:
   airflow-logs:
   grafana-data:
+  flink-checkpoints:
+  sqlite-data:
+  exports:
+  prometheus-data:

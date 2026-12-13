@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import signal
 import time
@@ -21,9 +22,25 @@ from producer.generator import REQUIRED_FIELDS, build_catalog, next_batch
 QUEUE_MAX_ATTEMPTS = 5
 QUEUE_POLL_TIMEOUT_SECONDS = 0.1
 FLUSH_TIMEOUT_SECONDS = 5.0
+VALID_PHASES = ("warmup", "measure")
 
 logger = logging.getLogger(__name__)
 _running = True
+
+
+def _benchmark_fields() -> dict:
+    """run_id and phase are stamped on every transaction for the Flink/Spark latency benchmark.
+
+    Both are read from the environment (infra/.env). Without BENCHMARK_RUN_ID nothing is added,
+    so the producer still works for the plain pipeline.
+    """
+    run_id = os.environ.get("BENCHMARK_RUN_ID", "").strip()
+    if not run_id:
+        return {}
+    phase = os.environ.get("BENCHMARK_PHASE", "measure").strip()
+    if phase not in VALID_PHASES:
+        raise RuntimeError(f"BENCHMARK_PHASE must be one of {VALID_PHASES}, got {phase!r}")
+    return {"run_id": run_id, "phase": phase}
 
 
 @dataclass
@@ -73,6 +90,7 @@ def _enqueue(
     transaction: dict,
     deliveries: _Deliveries,
     clock: Callable[[], float],
+    benchmark_fields: dict,
 ) -> float:
     """Queue a transaction and return the start time of the successful attempt."""
     missing = [field for field in REQUIRED_FIELDS if field not in transaction]
@@ -85,7 +103,7 @@ def _enqueue(
 
     # Serialize once so time spent waiting for queue space stays in the latency measurement.
     sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    value = json.dumps({**transaction, "sent_at": sent_at}).encode("utf-8")
+    value = json.dumps({**transaction, "sent_at": sent_at, **benchmark_fields}).encode("utf-8")
 
     for attempt in range(1, QUEUE_MAX_ATTEMPTS + 1):
         started_at = clock()
@@ -122,6 +140,9 @@ def main(
     rng = random.Random()
     deliveries = _Deliveries()
     producer = _producer(settings)
+    benchmark_fields = _benchmark_fields()
+    if benchmark_fields:
+        logger.info("Benchmark fields on every transaction: %s", benchmark_fields)
     try:
         rate = settings.producer_rate
         logger.info("Publishing to %s at a target of %s transactions/s", settings.kafka_transactions_topic, rate)
@@ -145,7 +166,12 @@ def main(
                         sleep(delay)
                 # Pace successful enqueue attempts, including after a queue-full wait.
                 next_send_at = _enqueue(
-                    producer, settings.kafka_transactions_topic, transaction, deliveries, clock
+                    producer,
+                    settings.kafka_transactions_topic,
+                    transaction,
+                    deliveries,
+                    clock,
+                    benchmark_fields,
                 ) + interval
                 producer.poll(0)
                 deliveries.raise_if_failed()
