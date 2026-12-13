@@ -1,0 +1,10 @@
+# L08 image: prom/prometheus:v3.13.6-distroless@sha256:87693aa00ec4c4460b9ee0d24ae687a456c6c05a3969a6ef094e5252789fd1e7
+# Use one Prometheus TSDB per campaign. Preserve it for restarts of that campaign.
+scrape_configs:
+  - job_name: paytanja-latency-monitor
+    scrape_interval: 5s
+    scrape_timeout: 3s
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - latency-monitor:8000
