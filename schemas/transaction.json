@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://paytanja.local/schemas/transaction.json",
   "title": "Transaction",
-  "description": "Kafka topic transactions. Key is card_id. fraude_injectee is an evaluation label and is not a detection feature.",
+  "description": "Kafka topic transactions. New producers use the same HMAC-SHA-256 pseudonym for the Kafka key and card_id. fraude_injectee is an evaluation label and is not a detection feature.",
   "type": "object",
   "required": [
     "transaction_id",

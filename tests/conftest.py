@@ -70,3 +70,8 @@ def spark():
         yield session
     finally:
         session.stop()
+
+
+@pytest.fixture
+def card_secret(monkeypatch):
+    monkeypatch.setenv("CARD_HMAC_KEY", "a" * 64)

@@ -33,7 +33,7 @@ Les défauts Python étaient de 40 cartes et 5 transactions/s. Les réglages 500
 |---|---|
 | Client | `confluent-kafka==2.16.2`, installé par le Dockerfile existant via `producer/requirements.txt`. |
 | Paramètres | `bootstrap.servers` selon `KAFKA_BOOTSTRAP_SERVERS`, `acks=all`, `enable.idempotence=True` et `linger.ms=50`. |
-| Contrat | Sujet configuré par `KAFKA_TRANSACTIONS_TOPIC`. Clé `card_id` et valeur JSON en UTF-8. Les dix champs obligatoires sont vérifiés avant soumission. |
+| Contrat | Sujet configuré par `KAFKA_TRANSACTIONS_TOPIC`. Clé Kafka et champ JSON `card_id` identiques après pseudonymisation HMAC-SHA-256. Les dix champs obligatoires sont vérifiés avant soumission. |
 | Livraison | `poll(0)` traite les callbacks. Le bilan distingue les messages mis en file, confirmés, échoués et non finalisés. Un échec de livraison journalise l'identifiant de transaction et le code Kafka, puis arrête le Producer. |
 | Saturation | Si la file refuse le message, le Producer retente la même soumission jusqu'à cinq tentatives au total, avec jusqu'à quatre appels à `poll(0.1)`. Il s'arrête en erreur si la file reste pleine. |
 | Arrêt | Un `flush(5.0)` dans `finally` traite les messages en attente. Des messages non finalisés ou un callback d'échec donnent un statut d'échec, y compris quand `flush()` retourne zéro. |

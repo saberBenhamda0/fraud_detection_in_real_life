@@ -1,0 +1,15 @@
+apiVersion: 1
+datasources:
+  - name: PayTanja ML
+    uid: paytanja-ml
+    type: postgres
+    access: proxy
+    url: ml-db:5432
+    user: dashboard
+    secureJsonData:
+      password: $ML_READER_PASSWORD
+    jsonData:
+      database: predictions
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false

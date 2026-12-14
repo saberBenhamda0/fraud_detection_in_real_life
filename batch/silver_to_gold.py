@@ -1,4 +1,4 @@
-"""Daily job 2/2: Silver -> Gold (card averages + daily risk statistics).
+"""Daily job 2/3: Silver -> Gold (card averages + daily risk statistics).
 
 The Gold table paytanja.gold.card_averages is the reference table joined by the
 streaming job for the "unusual amount" rule.
