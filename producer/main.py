@@ -15,6 +15,7 @@ from functools import partial
 
 from confluent_kafka import KafkaError, KafkaException, Message, Producer
 
+from producer.privacy import pseudonymize_card
 from config.logging import configure_logging
 from config.settings import Settings
 from producer.generator import REQUIRED_FIELDS, build_catalog, next_batch
@@ -98,12 +99,13 @@ def _enqueue(
         raise RuntimeError(f"Generator emitted a contract gap: {missing}")
 
     transaction_id = transaction["transaction_id"]
-    key = transaction["card_id"].encode("utf-8")
+    card = pseudonymize_card(transaction["card_id"])
+    key = card.encode()
     on_delivery = partial(deliveries.on_delivery, transaction_id)
 
     # Serialize once so time spent waiting for queue space stays in the latency measurement.
     sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    value = json.dumps({**transaction, "sent_at": sent_at, **benchmark_fields}).encode("utf-8")
+    value = json.dumps({**transaction, "sent_at": sent_at, **benchmark_fields, "card_id": card}).encode("utf-8")
 
     for attempt in range(1, QUEUE_MAX_ATTEMPTS + 1):
         started_at = clock()
@@ -177,8 +179,7 @@ def main(
                 deliveries.raise_if_failed()
                 if transaction["fraude_injectee"]:
                     logger.info(
-                        "Planted evaluation event card=%s amount=%s city=%s",
-                        transaction["card_id"],
+                        "Planted evaluation event amount=%s city=%s",
                         transaction["amount"],
                         transaction["city"],
                     )

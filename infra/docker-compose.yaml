@@ -213,6 +213,17 @@ services:
     restart: unless-stopped
 
   # ================================================================ Spark
+  spark-batch:
+    <<: *spark-common
+    build:
+      context: ..
+      dockerfile: infra/spark/Dockerfile.batch
+      args:
+        SPARK_IMAGE: ${SPARK_IMAGE:-apache/spark:4.1.2}
+    container_name: spark-batch
+    mem_limit: 2g
+    command: ["sleep", "infinity"]
+
   spark-master:
     <<: *spark-common
     container_name: spark-master
@@ -380,6 +391,22 @@ services:
   # ================================================================ ONE Grafana
   # Datasources: Kafka plugin (live alerts) + Prometheus (latency). Put the benchmark
   # datasource, provider and dashboard files inside ./grafana/provisioning and ./grafana/dashboards.
+  ml-db:
+    image: postgres:16-alpine
+    networks: [paytanja]
+    environment:
+      POSTGRES_DB: predictions
+      POSTGRES_PASSWORD: ${ML_DB_PASSWORD}
+      ML_READER_PASSWORD: ${ML_READER_PASSWORD}
+    volumes:
+      - ml-data:/var/lib/postgresql/data
+      - ./ml/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U postgres -d predictions"]
+      interval: 5s
+      retries: 12
+    restart: unless-stopped
+
   grafana:
     image: ${GRAFANA_IMAGE:-grafana/grafana:11.6.1}
     container_name: grafana
@@ -390,6 +417,7 @@ services:
       prometheus: {condition: service_started}
     ports: ["3000:3000"]
     environment:
+      ML_READER_PASSWORD: ${ML_READER_PASSWORD}
       GF_INSTALL_PLUGINS: hamedkarbasi93-kafka-datasource 1.10.0
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in infra/.env}
@@ -463,6 +491,7 @@ volumes:
   ivy-cache:
   airflow-pg-data:
   airflow-logs:
+  ml-data:
   grafana-data:
   flink-checkpoints:
   sqlite-data:

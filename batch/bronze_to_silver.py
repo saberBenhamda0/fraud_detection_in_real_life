@@ -1,4 +1,4 @@
-"""Daily job 1/2: clean one day of Bronze transactions into Silver.
+"""Daily job 1/3: clean one day of Bronze transactions into Silver.
 
 Idempotent: re-running a day replaces that day's Silver rows only.
 evaluation_label is never read.

@@ -12,6 +12,9 @@ import pytest
 from benchmark import campaign, replay
 
 
+pytestmark = pytest.mark.usefixtures("card_secret")
+
+
 @pytest.fixture
 def frozen_source(tmp_path):
     path = tmp_path / "watchlist.json"
@@ -161,9 +164,10 @@ def test_publish_captures_utc_before_enqueue_and_retries_same_bytes_at_monotone_
     assert clock.stamps == 3
     for attempt, original in zip(attempts[1:], rows, strict=True):
         _, _, key, value, partition = attempt
-        assert key == original["card_id"].encode() and partition is None
+        card = replay.pseudonymize_card(original["card_id"])
+        assert key == card.encode() != original["card_id"].encode() and partition is None
         payload = json.loads(value)
-        assert {name: payload[name] for name in original} == original
+        assert {name: payload[name] for name in original} == {**original, "card_id": card}
         assert payload["run_id"] == "case-001" and payload["phase"] == "measure"
     assert json.loads(attempts[0][3])["sent_at"] == "2025-01-01T00:00:00.000001Z"
     confirmed = [json.loads(line) for line in journal.getvalue().splitlines()]

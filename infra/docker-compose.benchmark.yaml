@@ -273,12 +273,15 @@ services:
     user: "${BENCHMARK_REPLAY_UID:-10001}:${BENCHMARK_REPLAY_GID:-10001}"
     entrypoint: ["python", "-m", "benchmark.replay"]
     command: ["--campaign", "/campaign", "--database", "/var/lib/paytanja/${BENCHMARK_SQLITE_FILENAME:-latency.sqlite}"]
-    environment: *campaign
+    environment:
+      <<: *campaign
+      CARD_HMAC_KEY: ${CARD_HMAC_KEY:?set CARD_HMAC_KEY in infra/.env}
     cpus: ${BENCHMARK_REPLAY_CPUS:-0.5}
     mem_limit: ${BENCHMARK_REPLAY_MEMORY:-512m}
     volumes:
       - sqlite-data:/var/lib/paytanja:ro
       - ../benchmark/campaign.py:/opt/paytanja/benchmark/campaign.py:ro
+      - ../producer:/opt/paytanja/producer:ro
       - ../benchmark/replay.py:/opt/paytanja/benchmark/replay.py:ro
       - ../benchmark/report.py:/opt/paytanja/benchmark/report.py:ro
       - ../benchmark/watchlist.py:/opt/paytanja/benchmark/watchlist.py:ro

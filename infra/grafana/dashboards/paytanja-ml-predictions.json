@@ -1,0 +1,630 @@
+{
+  "uid": "paytanja-ml-predictions",
+  "title": "PayTanja | ML prediction explorer",
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "utc",
+  "tags": [
+    "paytanja",
+    "ml"
+  ],
+  "timepicker": {
+    "hidden": true
+  },
+  "refresh": "5m",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Daily predictions · $day",
+      "type": "text",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 3
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**One day of Gold scores** · Choose *Held out* to review unseen cards. Filter by outcome to inspect errors. A score of **50% or higher** flags a payment. Actual labels come from the synthetic generator."
+      }
+    },
+    {
+      "id": 2,
+      "title": "Payments",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 3,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT count(*) FROM filtered",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Flagged by model",
+      "type": "stat",
+      "gridPos": {
+        "x": 6,
+        "y": 3,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT count(*) FILTER (WHERE prediction) FROM filtered",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Injected fraud",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 3,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "purple"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT count(*) FILTER (WHERE actual) FROM filtered",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Missed fraud",
+      "type": "stat",
+      "gridPos": {
+        "x": 18,
+        "y": 3,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT count(*) FILTER (WHERE actual AND NOT prediction) FROM filtered",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Score distribution · number of payments",
+      "type": "barchart",
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 15,
+        "h": 8
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "vertical",
+        "showValue": "auto",
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT concat(b*10,'–',b*10+10,'%') AS \"Score\",count(transaction_id) AS \"Payments\"\nFROM generate_series(0,9) AS b LEFT JOIN filtered ON least(9,floor(score*10))=b\nGROUP BY b ORDER BY b",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Outcomes",
+      "type": "table",
+      "gridPos": {
+        "x": 15,
+        "y": 7,
+        "w": 9,
+        "h": 8
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—",
+          "custom": {
+            "minWidth": 67
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Share"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "enablePagination": true
+        }
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT outcome AS \"Outcome\", count(*) AS \"Payments\",count(*)::float/sum(count(*)) OVER () AS \"Share\" FROM filtered GROUP BY outcome ORDER BY 2 DESC",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Payment review · 500 highest scores matching the filters",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 24,
+        "h": 13
+      },
+      "description": "Prior 60s counts earlier payments on this card. The watchlist flag and UTC hour are two of the four model inputs.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—",
+          "custom": {
+            "minWidth": 67
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Score"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 110
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "blue"
+                    },
+                    {
+                      "value": 0.5,
+                      "color": "orange"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Amount"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Transaction ID"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 315
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Outcome"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 156
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Unit"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "enablePagination": true
+        }
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "WITH detail AS (\n SELECT *, CASE WHEN actual IS NULL THEN 'Unlabelled' WHEN actual AND prediction THEN 'Detected fraud'\n WHEN actual THEN 'Missed fraud' WHEN prediction THEN 'False alarm' ELSE 'Correctly cleared' END AS outcome\n FROM scores WHERE model_date = ${day:sqlstring}::date\n AND (${cohort:sqlstring}='All cards' OR holdout=(${cohort:sqlstring}='Held out'))\n), filtered AS (SELECT * FROM detail WHERE ${result:sqlstring}='All outcomes' OR outcome=${result:sqlstring})\nSELECT score AS \"Score\",outcome AS \"Outcome\", CASE WHEN prediction THEN 'Fraud' ELSE 'Ordinary' END AS \"Prediction\",\nCASE WHEN actual IS NULL THEN 'Unknown' WHEN actual THEN 'Fraud' ELSE 'Ordinary' END AS \"Actual\",\namount AS \"Amount\",currency AS \"Unit\", to_char(event_time,'HH24:MI:SS') AS \"UTC\",\nrecent_count AS \"Prior 60s\", CASE WHEN risky THEN 'Yes' ELSE 'No' END AS \"Watchlist\",\nmerchant_id AS \"Merchant\",CASE WHEN holdout THEN 'Held out' ELSE 'Other' END AS \"Cards\",transaction_id AS \"Transaction ID\"\nFROM filtered ORDER BY score DESC,transaction_id LIMIT 500",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "day",
+        "label": "Model date",
+        "type": "query",
+        "datasource": {
+          "type": "postgres",
+          "uid": "paytanja-ml"
+        },
+        "query": "SELECT model_date::text FROM evaluation ORDER BY model_date DESC",
+        "definition": "SELECT model_date::text FROM evaluation ORDER BY model_date DESC",
+        "refresh": 1,
+        "sort": 0,
+        "current": {},
+        "options": []
+      },
+      {
+        "name": "cohort",
+        "label": "Cards",
+        "type": "custom",
+        "query": "All cards,Held out,Other",
+        "current": {
+          "text": "All cards",
+          "value": "All cards"
+        },
+        "options": [
+          {
+            "text": "All cards",
+            "value": "All cards",
+            "selected": true
+          },
+          {
+            "text": "Held out",
+            "value": "Held out",
+            "selected": false
+          },
+          {
+            "text": "Other",
+            "value": "Other",
+            "selected": false
+          }
+        ]
+      },
+      {
+        "name": "result",
+        "label": "Outcome",
+        "type": "custom",
+        "query": "All outcomes,Detected fraud,Missed fraud,False alarm,Correctly cleared,Unlabelled",
+        "current": {
+          "text": "All outcomes",
+          "value": "All outcomes"
+        },
+        "options": [
+          {
+            "text": "All outcomes",
+            "value": "All outcomes",
+            "selected": true
+          },
+          {
+            "text": "Detected fraud",
+            "value": "Detected fraud",
+            "selected": false
+          },
+          {
+            "text": "Missed fraud",
+            "value": "Missed fraud",
+            "selected": false
+          },
+          {
+            "text": "False alarm",
+            "value": "False alarm",
+            "selected": false
+          },
+          {
+            "text": "Correctly cleared",
+            "value": "Correctly cleared",
+            "selected": false
+          },
+          {
+            "text": "Unlabelled",
+            "value": "Unlabelled",
+            "selected": false
+          }
+        ]
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Evaluate model",
+      "type": "link",
+      "url": "/d/paytanja-ml-performance?var-day=${day}",
+      "targetBlank": false
+    }
+  ]
+}

@@ -1,0 +1,813 @@
+{
+  "uid": "paytanja-ml-performance",
+  "title": "PayTanja | ML model performance",
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "utc",
+  "tags": [
+    "paytanja",
+    "ml"
+  ],
+  "timepicker": {
+    "hidden": true
+  },
+  "refresh": "5m",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Model evaluation · $day",
+      "type": "text",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 3
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Logistic regression** · The test set contains labelled payments from cards excluded from training. Metrics cover the training window ending on this date. The decision threshold is **50%**."
+      }
+    },
+    {
+      "id": 2,
+      "title": "Training payments",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Labelled payments used to fit the model.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT training AS value FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Test payments",
+      "type": "stat",
+      "gridPos": {
+        "x": 4,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Labelled payments from held-out cards.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "purple"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT tp+tn+fp+fn AS value FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Precision",
+      "type": "stat",
+      "gridPos": {
+        "x": 8,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Share of flagged payments that were injected fraud.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT tp::float/nullif(tp+fp,0) AS value FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Recall",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Share of injected fraud detected.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT tp::float/nullif(tp+fn,0) AS value FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "F1 score",
+      "type": "stat",
+      "gridPos": {
+        "x": 16,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Harmonic mean of precision and recall.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT 2.0*tp/nullif(2*tp+fp+fn,0) AS value FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "ROC-AUC",
+      "type": "stat",
+      "gridPos": {
+        "x": 20,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Ranking performance across thresholds. Undefined for single-class tests.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 3,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "purple"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT auc AS value FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Fraud detected · TP",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT tp FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Fraud missed · FN",
+      "type": "stat",
+      "gridPos": {
+        "x": 6,
+        "y": 7,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT fn FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "False alarms · FP",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 7,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT fp FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Ordinary payments cleared · TN",
+      "type": "stat",
+      "gridPos": {
+        "x": 18,
+        "y": 7,
+        "w": 6,
+        "h": 4
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "background",
+        "justifyMode": "center"
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT tn FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Detection by actual class",
+      "type": "barchart",
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 11,
+        "h": 9
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "noValue": "—",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Incorrect"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "horizontal",
+        "stacking": "normal",
+        "showValue": "never",
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT 'Injected fraud' AS \"Actual class\", tp::float/nullif(tp+fn,0) AS \"Correct\", fn::float/nullif(tp+fn,0) AS \"Incorrect\" FROM evaluation WHERE model_date = ${day:sqlstring}::date\nUNION ALL SELECT 'Ordinary', tn::float/nullif(tn+fp,0), fp::float/nullif(tn+fp,0) FROM evaluation WHERE model_date = ${day:sqlstring}::date",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Last 10 model runs through $day",
+      "type": "table",
+      "gridPos": {
+        "x": 11,
+        "y": 11,
+        "w": 13,
+        "h": 9
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—",
+          "custom": {
+            "minWidth": 67
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Precision"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Recall"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "F1"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "AUC"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 3
+              },
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Date"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "enablePagination": true
+        }
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "paytanja-ml"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawSql": "SELECT model_date::text AS \"Date\",tp+tn+fp+fn AS \"Test size\",tp::float/nullif(tp+fp,0) AS \"Precision\",tp::float/nullif(tp+fn,0) AS \"Recall\",2.0*tp/nullif(2*tp+fp+fn,0) AS \"F1\",auc AS \"AUC\" FROM evaluation WHERE model_date <= ${day:sqlstring}::date ORDER BY model_date DESC LIMIT 10",
+          "rawQuery": true,
+          "format": "table",
+          "editorMode": "code",
+          "datasource": {
+            "type": "postgres",
+            "uid": "paytanja-ml"
+          }
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "day",
+        "label": "Model date",
+        "type": "query",
+        "datasource": {
+          "type": "postgres",
+          "uid": "paytanja-ml"
+        },
+        "query": "SELECT model_date::text FROM evaluation ORDER BY model_date DESC",
+        "definition": "SELECT model_date::text FROM evaluation ORDER BY model_date DESC",
+        "refresh": 1,
+        "sort": 0,
+        "current": {},
+        "options": []
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Explore payments",
+      "type": "link",
+      "url": "/d/paytanja-ml-predictions?var-day=${day}",
+      "targetBlank": false
+    }
+  ]
+}

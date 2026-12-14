@@ -59,6 +59,9 @@ class BrokerDouble:
         return 0
 
 
+pytestmark = pytest.mark.usefixtures("card_secret")
+
+
 @pytest.fixture
 def settings():
     with patch.dict(os.environ, {}, clear=True):
@@ -184,15 +187,16 @@ def test_enqueue_preserves_utf8_json_and_waits_for_confirmation(
     producer = Mock(spec=Producer)
     deliveries = app._Deliveries()
 
-    app._enqueue(producer, settings.kafka_transactions_topic, message, deliveries, clock.monotonic)
+    app._enqueue(producer, settings.kafka_transactions_topic, message, deliveries, clock.monotonic, {})
 
     producer.produce.assert_called_once()
     assert producer.produce.call_args.args == ("transactions-test",)
     arguments = producer.produce.call_args.kwargs
-    assert arguments["key"] == b"card-\xc3\xa9001"
+    card = app.pseudonymize_card(message["card_id"])
+    assert arguments["key"] == card.encode() != message["card_id"].encode()
     decoded = json.loads(arguments["value"].decode("utf-8"))
     sent_at = "2026-12-06T10:00:00.125000Z"
-    assert decoded == {**message, "sent_at": sent_at}
+    assert decoded == {**message, "card_id": card, "sent_at": sent_at}
     assert set(REQUIRED_FIELDS) | {"sent_at"} == set(decoded)
     assert datetime.fromisoformat(decoded["sent_at"]) == datetime(
         2026, 12, 6, 10, 0, 0, 125000, tzinfo=timezone.utc
@@ -294,9 +298,14 @@ def test_temporary_queue_saturation_retries_same_message_and_preserves_cadence(
     assert first == second_attempt == third_attempt
     first_value = first.kwargs["value"]
     assert first_value is second_attempt.kwargs["value"] is third_attempt.kwargs["value"]
-    assert json.loads(first_value) == {**transaction, "sent_at": "2026-12-06T10:00:00.125000Z"}
+    assert json.loads(first_value) == {
+        **transaction,
+        "card_id": app.pseudonymize_card(transaction["card_id"]),
+        "sent_at": "2026-12-06T10:00:00.125000Z",
+    }
     assert json.loads(next_message.kwargs["value"]) == {
         **second,
+        "card_id": app.pseudonymize_card(second["card_id"]),
         "sent_at": "2026-12-06T10:00:00.375000Z",
     }
     assert utc_clock.call_args_list == [call(timezone.utc), call(timezone.utc)]
@@ -410,3 +419,16 @@ def test_disabled_rate_does_not_sleep(run_producer, broker, clock, caplog):
     assert clock.sleeps == []
     assert broker.poll.call_args_list == [call(0)] * 3
     assert_shutdown_summary(broker, caplog, submitted=3, confirmed=3, failed=0, pending=0)
+
+
+def test_card_pseudonym(monkeypatch):
+    import hmac
+
+    token = app.pseudonymize_card("card-001")
+    assert token == hmac.digest(b"a" * 64, b"card-001", "sha256").hex()
+    assert token != app.pseudonymize_card("card-002")
+    monkeypatch.setenv("CARD_HMAC_KEY", "b" * 64)
+    assert token != app.pseudonymize_card("card-001")
+    monkeypatch.delenv("CARD_HMAC_KEY")
+    with pytest.raises(ValueError, match="CARD_HMAC_KEY"):
+        app.pseudonymize_card("card-001")

@@ -13,6 +13,7 @@ from time import monotonic
 
 from confluent_kafka import KafkaException, Producer
 
+from producer.privacy import pseudonymize_card
 from benchmark.campaign import (
     ATTEMPT, DELIVERIES, MANIFEST, PARTITIONS, canonical, digest, load_campaign, monitor_database,
     partition_watermarks, read_rows, utc_text, write_json,
@@ -52,12 +53,13 @@ class Publication:
 
 def enqueue(producer, topic, row, run_id, callback, *, partition, clock, utc_now, stop):
     """Stamp and serialize once before the first attempt, including when the queue is full."""
-    key = row["card_id"].encode("utf-8")
+    card = pseudonymize_card(row["card_id"])
+    key = card.encode()
     fields = {"key": key}
     if partition is not None:
         fields["partition"] = partition
     sent_at = utc_text(utc_now())
-    value = canonical({**row, "run_id": run_id, "sent_at": sent_at})
+    value = canonical({**row, "card_id": card, "run_id": run_id, "sent_at": sent_at})
     for attempt in range(QUEUE_ATTEMPTS):
         if stop.is_set():
             raise InterruptedError("stop requested before enqueue")
