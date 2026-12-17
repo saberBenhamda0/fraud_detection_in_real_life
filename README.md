@@ -1,5 +1,9 @@
 # PayTanja | Payment fraud detection with Spark and Flink
 
+**Authors:** Inass Alilou and Saber Ben Hamda  
+**Supervised by:** Prof. Hassan Zili  
+**Degree Program:** Master's in IT Security and Big Data
+
 PayTanja is a school project that processes **synthetic card payments**. It explores three questions.
 
 1. Which suspicious payments can we flag as they arrive?
